@@ -1,0 +1,190 @@
+{
+  "type": "readme",
+  "name": "wireframe",
+  "what": "A Node CLI and agent skill that renders live web pages as gray-box wireframe PNGs with proposed placeholders.",
+  "for": "Use this to capture the layout of any local or public web page and show where a new section belongs.",
+  "elsewhere": [
+    {
+      "if": "You want full-color, pixel-accurate browser screenshots",
+      "go": "use [Playwright](https://playwright.dev) directly."
+    }
+  ],
+  "agents": "SKILL.md",
+  "visitors": [
+    {
+      "who": "a developer who wants a quick gray-box mockup of a live page with a new section slot",
+      "stays": true
+    },
+    {
+      "who": "someone installing the agent skill for generating layout wireframes",
+      "stays": true
+    },
+    {
+      "who": "an engineer looking for full-color visual regression screenshots",
+      "stays": false
+    }
+  ],
+  "questions": [
+    {
+      "q": "What command installs Playwright and Chromium?",
+      "a": "npm install && npx playwright install chromium"
+    },
+    {
+      "q": "Which flag renders real body text instead of gray bars?",
+      "a": "--keep-text"
+    },
+    {
+      "q": "Where are output PNGs saved when --out is omitted?",
+      "a": "$WIREFRAME_OUT_DIR or the system temporary directory"
+    },
+    {
+      "q": "What command runs the test suite?",
+      "a": "npm test"
+    }
+  ],
+  "sections": [
+    {
+      "id": "install",
+      "heading": "Install and run",
+      "lead": "Requires Node 18.3 or newer and a Playwright Chromium install.",
+      "blocks": [
+        {
+          "type": "commands",
+          "lines": [
+            {
+              "run": "npm install",
+              "does": "install Playwright dependency"
+            },
+            {
+              "run": "npx playwright install chromium",
+              "does": "download headless Chromium"
+            },
+            {
+              "run": "node scripts/wireframe.mjs http://localhost:3000 --label \"New row\"",
+              "does": "render a desktop wireframe PNG"
+            }
+          ]
+        },
+        {
+          "type": "note",
+          "text": "Point `WIREFRAME_PLAYWRIGHT_FROM` or `PLAYWRIGHT_PATH` at an existing project directory, `package.json`, or module entrypoint to reuse Playwright."
+        }
+      ]
+    },
+    {
+      "id": "options",
+      "heading": "Configure viewport and placeholders",
+      "lead": "Choose viewport dimensions, pre-capture clicks, and where a dashed placeholder box appears.",
+      "blocks": [
+        {
+          "type": "table",
+          "columns": [
+            "Flag",
+            "What it controls"
+          ],
+          "groups": [
+            {
+              "name": "Capture and layout",
+              "rows": [
+                [
+                  "`--mobile`",
+                  "390x844 touch viewport instead of 1440x900 desktop"
+                ],
+                [
+                  "`--viewport <W>x<H>`",
+                  "Explicit viewport size overriding desktop and mobile defaults"
+                ],
+                [
+                  "`--click \"<css>\"`",
+                  "Click matching element before capture; repeatable"
+                ],
+                [
+                  "`--keep-text`",
+                  "Render readable body copy instead of gray bars"
+                ],
+                [
+                  "`--out <file.png>`",
+                  "Output file path (default uses `WIREFRAME_OUT_DIR` or temp dir)"
+                ]
+              ]
+            },
+            {
+              "name": "Placeholder",
+              "rows": [
+                [
+                  "`--insert-before-text \"<heading>\"`",
+                  "Insert placeholder before section matching heading text"
+                ],
+                [
+                  "`--insert-before` / `--insert-after`",
+                  "Insert placeholder relative to a CSS selector"
+                ],
+                [
+                  "`--label \"<text>\"`",
+                  "Placeholder heading label (default `NEW SECTION`)"
+                ],
+                [
+                  "`--height <px>`",
+                  "Placeholder height in pixels (default 260)"
+                ],
+                [
+                  "`--tiles <n>`",
+                  "Card tiles inside the placeholder (default 0)"
+                ]
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "files",
+      "heading": "Files and tests",
+      "lead": "The CLI script, test suite, package manifest, and agent instructions live in this folder.",
+      "blocks": [
+        {
+          "type": "table",
+          "columns": [
+            "Path",
+            "Purpose"
+          ],
+          "rows": [
+            [
+              "`scripts/wireframe.mjs`",
+              "CLI entrypoint and browser wireframe renderer"
+            ],
+            [
+              "`scripts/wireframe.test.mjs`",
+              "Unit and local HTTP Playwright smoke tests"
+            ],
+            [
+              "[SKILL.md](SKILL.md)",
+              "Agent workflow instructions and option reference"
+            ],
+            [
+              "`package.json`",
+              "Package metadata, bin entry, and test script"
+            ],
+            [
+              "[LICENSE](LICENSE)",
+              "MIT license terms"
+            ]
+          ]
+        },
+        {
+          "type": "commands",
+          "lines": [
+            {
+              "run": "npm test",
+              "does": "run CLI unit and browser tests"
+            },
+            {
+              "run": "node scripts/wireframe.mjs --help",
+              "does": "print all flags and defaults"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

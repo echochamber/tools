@@ -1,0 +1,1635 @@
+#!/usr/bin/env python3
+"""Publish opt-in tools from a source repository to a public monorepo.
+
+Any folder under the configured scan directory containing a publish.json
+manifest is discovered. Run with no arguments for an interactive TUI, or pass
+--list / --diff / tool names.
+"""
+
+from __future__ import annotations
+
+import argparse
+import curses
+from dataclasses import dataclass, field
+from datetime import date
+import difflib
+import filecmp
+import fnmatch
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from typing import Mapping
+
+DEFAULT_EXCLUDES = (
+    ".DS_Store",
+    "__pycache__",
+    "*.pyc",
+    "publish.json",
+)
+
+PRUNE_DIRS = frozenset({".git", "node_modules", "__pycache__", ".venv", "venv"})
+
+TABLE_START = "<!-- TOOLS_TABLE_START -->"
+TABLE_END = "<!-- TOOLS_TABLE_END -->"
+
+TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+KEY_ESC = 27
+DEFAULT_NOSLOP_REL = Path(".agents") / "skills" / "noslop" / "scripts" / "readme"
+
+
+class ConfigError(ValueError):
+    """Raised when publish-tool configuration is missing or invalid."""
+
+
+class ManifestError(ValueError):
+    """Raised when a publish.json manifest is invalid or unsafe."""
+
+
+def infer_github_repo(remote_url: str) -> str | None:
+    """Extract 'owner/repo' from an HTTPS or SSH GitHub remote URL."""
+    url = remote_url.strip()
+    if not url:
+        return None
+    path: str | None = None
+    match = re.match(
+        r"^(?:https?|ssh)://(?:[^@/]+@)?github\.com(?::\d+)?/(.+)$",
+        url,
+        re.IGNORECASE,
+    )
+    if match:
+        path = match.group(1)
+    else:
+        match = re.match(r"^[^@/]+@github\.com:(.+)$", url, re.IGNORECASE)
+        if match:
+            path = match.group(1)
+    if not path:
+        return None
+    path = path.strip("/")
+    if path.endswith(".git"):
+        path = path[:-4]
+    parts = [part for part in path.split("/") if part]
+    if len(parts) != 2:
+        return None
+    return f"{parts[0]}/{parts[1]}"
+
+
+@dataclass
+class Config:
+    source_repo: Path
+    target_repo: Path
+    github_repo: str | None = None
+    scan_dir: str = "."
+    branch: str = "main"
+    remote: str = "origin"
+    catalog_path: Path | None = None
+    noslop_readme_script: Path | None = None
+    noslop_explicit: bool = False
+
+    def scan_root(self) -> Path:
+        expanded = os.path.expanduser(self.scan_dir)
+        path = Path(expanded)
+        if not path.is_absolute():
+            path = self.source_repo / path
+        return path.resolve()
+
+    def repo_tool_url(self, name: str) -> str | None:
+        if not self.github_repo:
+            return None
+        return f"https://github.com/{self.github_repo}/tree/{self.branch}/{name}"
+
+    def release_zip_url(self, name: str) -> str | None:
+        if not self.github_repo:
+            return None
+        return (
+            f"https://github.com/{self.github_repo}/releases/download/"
+            f"{name}-latest/{name}.zip"
+        )
+
+
+def _home_dir(environ: Mapping[str, str] | None = None) -> Path:
+    env = os.environ if environ is None else environ
+    home = env.get("HOME", "").strip()
+    return Path(home) if home else Path.home()
+
+
+def _expand_path(raw: str, environ: Mapping[str, str] | None = None) -> Path:
+    if raw == "~":
+        return _home_dir(environ)
+    if raw.startswith("~/") or (os.sep != "/" and raw.startswith(f"~{os.sep}")):
+        return _home_dir(environ) / raw[2:]
+    return Path(os.path.expanduser(raw))
+
+
+def default_config_path(env: Mapping[str, str] | None = None) -> Path:
+    environ = os.environ if env is None else env
+    xdg = environ.get("XDG_CONFIG_HOME", "").strip()
+    base = _expand_path(xdg, environ) if xdg else (_home_dir(environ) / ".config")
+    return base / "publish-tool" / "config.json"
+
+
+def _resolve_setting(
+    cli_val: str | None,
+    env_key: str,
+    cfg_key: str,
+    cfg_data: dict[str, object],
+    cfg_path: Path,
+    environ: Mapping[str, str],
+    default: str | None = None,
+) -> str | None:
+    if cli_val is not None and cli_val.strip():
+        return cli_val.strip()
+    env_val = environ.get(env_key, "").strip()
+    if env_val:
+        return env_val
+    if cfg_key in cfg_data and cfg_data[cfg_key] is not None:
+        raw = cfg_data[cfg_key]
+        if not isinstance(raw, str):
+            raise ConfigError(
+                f"Config {cfg_path}: '{cfg_key}' must be a string or null"
+            )
+        if raw.strip():
+            return raw.strip()
+    return default
+
+
+def load_config(
+    args: argparse.Namespace,
+    env: Mapping[str, str] | None = None,
+) -> Config:
+    environ = os.environ if env is None else env
+
+    cli_cfg = getattr(args, "config", None)
+    env_cfg = environ.get("PUBLISH_TOOL_CONFIG", "").strip()
+    if cli_cfg is not None and cli_cfg.strip():
+        cfg_path = _expand_path(cli_cfg.strip(), environ)
+        cfg_explicit = True
+    elif env_cfg:
+        cfg_path = _expand_path(env_cfg, environ)
+        cfg_explicit = True
+    else:
+        cfg_path = default_config_path(environ)
+        cfg_explicit = False
+
+    if cfg_explicit and not cfg_path.is_file():
+        raise ConfigError(f"Config file not found: {cfg_path}")
+
+    cfg_data: dict[str, object] = {}
+    if cfg_path.is_file():
+        try:
+            loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError) as err:
+            raise ConfigError(f"Invalid config file {cfg_path}: {err}") from err
+        if not isinstance(loaded, dict):
+            raise ConfigError(
+                f"Config file {cfg_path} must contain a JSON object"
+            )
+        cfg_data = loaded
+
+    raw_source = _resolve_setting(
+        getattr(args, "source", None),
+        "PUBLISH_TOOL_SOURCE_REPO",
+        "source_repo",
+        cfg_data,
+        cfg_path,
+        environ,
+    )
+    raw_target = _resolve_setting(
+        getattr(args, "target", None),
+        "PUBLISH_TOOL_TARGET_REPO",
+        "target_repo",
+        cfg_data,
+        cfg_path,
+        environ,
+    )
+
+    if not raw_source:
+        raise ConfigError(
+            "Missing source_repo. Configure it in ~/.config/publish-tool/config.json "
+            "or pass --source and --target."
+        )
+    if not raw_target:
+        raise ConfigError(
+            "Missing target_repo. Configure it in ~/.config/publish-tool/config.json "
+            "or pass --source and --target."
+        )
+
+    source_repo = _expand_path(raw_source, environ).resolve()
+    target_repo = _expand_path(raw_target, environ).resolve()
+
+    if not source_repo.is_dir():
+        raise ConfigError(
+            f"Source repo directory not found: {source_repo}. "
+            "Check ~/.config/publish-tool/config.json or pass --source / --target."
+        )
+    if not target_repo.is_dir():
+        raise ConfigError(
+            f"Target repo directory not found: {target_repo}. "
+            "Check ~/.config/publish-tool/config.json or pass --source / --target."
+        )
+
+    raw_scan_dir = (
+        _resolve_setting(
+            getattr(args, "scan_dir", None),
+            "PUBLISH_TOOL_SCAN_DIR",
+            "scan_dir",
+            cfg_data,
+            cfg_path,
+            environ,
+            default=".",
+        )
+        or "."
+    )
+    scan_dir = str(_expand_path(raw_scan_dir, environ))
+    scan_root_path = Path(scan_dir)
+    if not scan_root_path.is_absolute():
+        scan_root_path = source_repo / scan_root_path
+    scan_root_res = scan_root_path.resolve()
+    if not scan_root_res.is_relative_to(source_repo):
+        raise ConfigError(f"scan_dir escapes source_repo: {raw_scan_dir}")
+
+    branch = (
+        _resolve_setting(
+            getattr(args, "branch", None),
+            "PUBLISH_TOOL_BRANCH",
+            "branch",
+            cfg_data,
+            cfg_path,
+            environ,
+            default="main",
+        )
+        or "main"
+    )
+    remote = (
+        _resolve_setting(
+            getattr(args, "remote", None),
+            "PUBLISH_TOOL_REMOTE",
+            "remote",
+            cfg_data,
+            cfg_path,
+            environ,
+            default="origin",
+        )
+        or "origin"
+    )
+
+    raw_catalog = _resolve_setting(
+        getattr(args, "catalog", None),
+        "PUBLISH_TOOL_CATALOG",
+        "catalog_path",
+        cfg_data,
+        cfg_path,
+        environ,
+    )
+    catalog_path: Path | None = None
+    if raw_catalog:
+        cat_p = _expand_path(raw_catalog, environ)
+        if not cat_p.is_absolute():
+            cat_p = source_repo / cat_p
+        catalog_path = cat_p.resolve()
+
+    raw_noslop = _resolve_setting(
+        None,
+        "NOSLOP_README_SCRIPT",
+        "noslop_readme_script",
+        cfg_data,
+        cfg_path,
+        environ,
+    )
+    noslop_explicit = raw_noslop is not None
+    noslop_script = _expand_path(raw_noslop, environ) if raw_noslop else None
+    if noslop_explicit and (noslop_script is None or not noslop_script.is_file()):
+        raise ConfigError(
+            f"Configured noslop readme script not found: {noslop_script}"
+        )
+
+    github_repo = _resolve_setting(
+        getattr(args, "repo", None),
+        "PUBLISH_TOOL_GITHUB_REPO",
+        "github_repo",
+        cfg_data,
+        cfg_path,
+        environ,
+    )
+    if not github_repo:
+        remote_res = subprocess.run(
+            ["git", "-C", str(target_repo), "remote", "get-url", remote],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if remote_res.returncode == 0:
+            github_repo = infer_github_repo(remote_res.stdout.strip())
+
+    return Config(
+        source_repo=source_repo,
+        target_repo=target_repo,
+        github_repo=github_repo,
+        scan_dir=scan_dir,
+        branch=branch,
+        remote=remote,
+        catalog_path=catalog_path,
+        noslop_readme_script=noslop_script,
+        noslop_explicit=noslop_explicit,
+    )
+
+
+def find_noslop_readme_script(config: Config) -> Path | None:
+    if config.noslop_explicit:
+        if config.noslop_readme_script is None or not config.noslop_readme_script.is_file():
+            raise RuntimeError(
+                f"Configured noslop readme script not found: {config.noslop_readme_script}"
+            )
+        return config.noslop_readme_script
+    candidate = Path.home() / DEFAULT_NOSLOP_REL
+    if candidate.is_file():
+        return candidate
+    return None
+
+
+def build_noslop_readme(plan_path: Path, script: Path) -> None:
+    res = subprocess.run(
+        ["bash", str(script), "build", str(plan_path)],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        detail = (res.stdout + res.stderr).strip()
+        raise RuntimeError(f"noslop readme build failed for {plan_path}:\n{detail}")
+
+
+@dataclass
+class FileDelta:
+    added: list[str] = field(default_factory=list)
+    modified: list[str] = field(default_factory=list)
+    deleted: list[str] = field(default_factory=list)
+
+    @property
+    def has_changes(self) -> bool:
+        return bool(self.added or self.modified or self.deleted)
+
+    def summary(self) -> str:
+        parts: list[str] = []
+        if self.added:
+            parts.append(f"+{len(self.added)}")
+        if self.modified:
+            parts.append(f"~{len(self.modified)}")
+        if self.deleted:
+            parts.append(f"-{len(self.deleted)}")
+        return " ".join(parts) if parts else "no changes"
+
+
+@dataclass
+class PublishableTool:
+    name: str
+    description: str
+    source_dir: Path
+    rel_source_dir: str
+    include: list[str]
+    overlay: str | None
+    exclude: list[str]
+    manifest_path: Path | None = None
+    status: str = "UP TO DATE"
+    delta: FileDelta = field(default_factory=FileDelta)
+
+    def badge(self) -> str:
+        if self.status in {"NEW", "CHANGED"}:
+            return f"{self.status} ({self.delta.summary()})"
+        return "UP TO DATE"
+
+
+def is_excluded(rel_path: str, patterns: tuple[str, ...] | list[str]) -> bool:
+    parts = Path(rel_path).parts
+    for pat in patterns:
+        if fnmatch.fnmatch(rel_path, pat):
+            return True
+        if any(fnmatch.fnmatch(part, pat) for part in parts):
+            return True
+    return False
+
+
+def _validate_tool_name(name: str, target_repo: Path, manifest_path: Path) -> None:
+    if not TOOL_NAME_RE.match(name):
+        raise ManifestError(
+            f"{manifest_path}: invalid tool name {name!r}; must match {TOOL_NAME_RE.pattern}"
+        )
+    target_root = target_repo.resolve()
+    dest = (target_root / name).resolve()
+    if dest.parent != target_root:
+        raise ManifestError(
+            f"{manifest_path}: tool name {name!r} does not resolve directly under {target_root}"
+        )
+
+
+def _validate_subpath(
+    rel: str,
+    root_dir: Path,
+    label: str,
+    tool_name: str,
+    *,
+    allow_root: bool,
+) -> Path:
+    if not rel or "\x00" in rel:
+        raise ManifestError(f"{tool_name}: empty or invalid {label} path: {rel!r}")
+    expanded = os.path.expanduser(rel)
+    path = Path(rel)
+    if os.path.isabs(expanded) or path.is_absolute() or rel.startswith("~"):
+        raise ManifestError(
+            f"{tool_name}: {label} path must be relative, got {rel!r}"
+        )
+    if ".." in path.parts:
+        raise ManifestError(
+            f"{tool_name}: {label} path must not contain '..': {rel!r}"
+        )
+    root_res = root_dir.resolve()
+    resolved = (root_res / path).resolve()
+    if not resolved.is_relative_to(root_res):
+        raise ManifestError(
+            f"{tool_name}: {label} path escapes {root_res}: {rel!r}"
+        )
+    if not allow_root and resolved == root_res:
+        raise ManifestError(
+            f"{tool_name}: {label} path must name a subdirectory, got {rel!r}"
+        )
+    return resolved
+
+
+def discover_tools(config: Config) -> list[PublishableTool]:
+    scan_root = config.scan_root()
+    if not scan_root.is_dir():
+        return []
+
+    target_res = config.target_repo.resolve()
+    source_res = config.source_repo.resolve()
+    manifest_paths: list[Path] = []
+
+    for dirpath, dirnames, filenames in os.walk(scan_root):
+        cur_dir = Path(dirpath)
+        if cur_dir.resolve() == target_res:
+            dirnames[:] = []
+            continue
+        kept: list[str] = []
+        for dirname in sorted(dirnames):
+            if dirname in PRUNE_DIRS:
+                continue
+            if (cur_dir / dirname).resolve() == target_res:
+                continue
+            kept.append(dirname)
+        dirnames[:] = kept
+        if "publish.json" in filenames:
+            manifest_paths.append(cur_dir / "publish.json")
+
+    manifest_paths.sort()
+    tools: list[PublishableTool] = []
+    seen_names: dict[str, Path] = {}
+
+    for manifest_path in manifest_paths:
+        tool_dir = manifest_path.parent
+        try:
+            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError) as err:
+            raise ManifestError(f"Invalid JSON in {manifest_path}: {err}") from err
+
+        if not isinstance(data, dict):
+            raise ManifestError(f"{manifest_path}: manifest must be a JSON object")
+
+        raw_name = data.get("name")
+        if raw_name is None:
+            name = tool_dir.name
+        elif isinstance(raw_name, str):
+            name = raw_name
+        else:
+            raise ManifestError(f"{manifest_path}: 'name' must be a string")
+        _validate_tool_name(name, config.target_repo, manifest_path)
+
+        if name in seen_names:
+            raise ManifestError(
+                f"Duplicate tool name {name!r} in {seen_names[name]} and {manifest_path}"
+            )
+        seen_names[name] = manifest_path
+
+        raw_desc = data.get("description", "")
+        if raw_desc is None:
+            description = ""
+        elif isinstance(raw_desc, str):
+            description = raw_desc.strip()
+        else:
+            raise ManifestError(f"{manifest_path}: 'description' must be a string")
+
+        raw_include = data.get("include", [])
+        if not isinstance(raw_include, list) or not all(
+            isinstance(item, str) for item in raw_include
+        ):
+            raise ManifestError(
+                f"{manifest_path}: 'include' must be a list of strings"
+            )
+
+        raw_exclude = data.get("exclude", [])
+        if not isinstance(raw_exclude, list) or not all(
+            isinstance(item, str) for item in raw_exclude
+        ):
+            raise ManifestError(
+                f"{manifest_path}: 'exclude' must be a list of strings"
+            )
+
+        overlay = data.get("overlay")
+        if overlay is not None and not isinstance(overlay, str):
+            raise ManifestError(
+                f"{manifest_path}: 'overlay' must be a string or null"
+            )
+
+        rel_source = tool_dir.resolve().relative_to(source_res).as_posix()
+        tools.append(
+            PublishableTool(
+                name=name,
+                description=description,
+                source_dir=tool_dir,
+                rel_source_dir=rel_source,
+                include=list(raw_include),
+                overlay=overlay,
+                exclude=list(DEFAULT_EXCLUDES) + list(raw_exclude),
+                manifest_path=manifest_path,
+            )
+        )
+
+    tools.sort(key=lambda t: t.name)
+    return tools
+
+
+def copy_entry(
+    src: Path,
+    dst: Path,
+    excludes: list[str],
+    base_rel: str,
+    *,
+    visited: set[tuple[int, int]] | None = None,
+    skip_prefix: str | None = None,
+) -> None:
+    if base_rel and is_excluded(base_rel, excludes):
+        return
+    if skip_prefix and base_rel and (
+        base_rel == skip_prefix or base_rel.startswith(skip_prefix + "/")
+    ):
+        return
+
+    if src.is_dir():
+        st = src.stat()
+        dir_key = (st.st_dev, st.st_ino)
+        seen = set() if visited is None else visited
+        if dir_key in seen:
+            return
+        next_seen = seen | {dir_key}
+
+        if dst.is_symlink() or (dst.exists() and not dst.is_dir()):
+            dst.unlink()
+        for child in sorted(src.iterdir()):
+            child_rel = f"{base_rel}/{child.name}" if base_rel else child.name
+            copy_entry(
+                child,
+                dst / child.name,
+                excludes,
+                child_rel,
+                visited=next_seen,
+                skip_prefix=skip_prefix,
+            )
+    elif src.is_file():
+        if dst.is_dir() and not dst.is_symlink():
+            shutil.rmtree(dst)
+        elif dst.is_symlink() or dst.exists():
+            dst.unlink()
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+
+
+def stage_tool(tool: PublishableTool, stage_dir: Path, config: Config) -> None:
+    if stage_dir.exists():
+        shutil.rmtree(stage_dir)
+    stage_dir.mkdir(parents=True, exist_ok=True)
+
+    overlay_prefix: str | None = None
+    if tool.overlay is not None:
+        _validate_subpath(
+            tool.overlay,
+            tool.source_dir,
+            "overlay",
+            tool.name,
+            allow_root=False,
+        )
+        overlay_prefix = Path(tool.overlay).as_posix().strip("/")
+
+    for rel in tool.include:
+        src = _validate_subpath(
+            rel,
+            tool.source_dir,
+            "include",
+            tool.name,
+            allow_root=True,
+        )
+        _validate_subpath(
+            rel,
+            stage_dir,
+            "include destination",
+            tool.name,
+            allow_root=True,
+        )
+        if not src.exists():
+            raise FileNotFoundError(
+                f"{tool.name}: include path not found: {src}"
+            )
+        norm_rel = Path(rel).as_posix().strip("/")
+        if norm_rel == ".":
+            base_rel = ""
+            dst = stage_dir
+        else:
+            base_rel = norm_rel
+            dst = stage_dir / norm_rel
+        copy_entry(
+            src,
+            dst,
+            tool.exclude,
+            base_rel,
+            skip_prefix=overlay_prefix,
+        )
+
+    if tool.overlay is not None:
+        overlay_dir = _validate_subpath(
+            tool.overlay,
+            tool.source_dir,
+            "overlay",
+            tool.name,
+            allow_root=False,
+        )
+        if not overlay_dir.is_dir():
+            raise FileNotFoundError(
+                f"{tool.name}: overlay directory not found: {overlay_dir}"
+            )
+        for child in sorted(overlay_dir.iterdir()):
+            copy_entry(child, stage_dir / child.name, tool.exclude, child.name)
+
+    plan_path = stage_dir / "README.noslop.json"
+    if plan_path.is_file():
+        script = find_noslop_readme_script(config)
+        if script is not None:
+            build_noslop_readme(plan_path, script)
+        elif (stage_dir / "README.md").is_file():
+            print(
+                f"publish-tool: {tool.name}: noslop readme script not found; "
+                "skipping README.md rebuild.",
+                file=sys.stderr,
+            )
+        else:
+            raise RuntimeError(
+                f"{tool.name}: README.noslop.json present without README.md "
+                "and noslop readme script not found"
+            )
+
+
+def list_files(root: Path, excludes: list[str]) -> dict[str, Path]:
+    if not root.is_dir():
+        return {}
+    result: dict[str, Path] = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        cur_dir = Path(dirpath)
+        rel_dir = cur_dir.relative_to(root)
+        kept: list[str] = []
+        for dirname in sorted(dirnames):
+            if dirname in {".git", "__pycache__"}:
+                continue
+            d_rel = (rel_dir / dirname).as_posix() if rel_dir != Path(".") else dirname
+            if is_excluded(d_rel, excludes):
+                continue
+            kept.append(dirname)
+        dirnames[:] = kept
+        for fname in sorted(filenames):
+            fpath = cur_dir / fname
+            if not fpath.is_file():
+                continue
+            rel = (rel_dir / fname).as_posix() if rel_dir != Path(".") else fname
+            if is_excluded(rel, excludes):
+                continue
+            result[rel] = fpath
+    return dict(sorted(result.items()))
+
+
+def files_equal(a: Path, b: Path) -> bool:
+    if not filecmp.cmp(str(a), str(b), shallow=False):
+        return False
+    a_exec = bool(a.stat().st_mode & stat.S_IXUSR)
+    b_exec = bool(b.stat().st_mode & stat.S_IXUSR)
+    return a_exec == b_exec
+
+
+def compute_delta(
+    tool: PublishableTool, stage_dir: Path, target_repo: Path
+) -> tuple[str, FileDelta]:
+    target_dir = target_repo / tool.name
+    staged_files = list_files(stage_dir, tool.exclude)
+    if not target_dir.is_dir():
+        return "NEW", FileDelta(added=sorted(staged_files.keys()))
+
+    target_files = list_files(target_dir, tool.exclude)
+    delta = FileDelta()
+    for rel, spath in staged_files.items():
+        if rel not in target_files:
+            delta.added.append(rel)
+        elif not files_equal(spath, target_files[rel]):
+            delta.modified.append(rel)
+    for rel in target_files:
+        if rel not in staged_files:
+            delta.deleted.append(rel)
+
+    status = "CHANGED" if delta.has_changes else "UP TO DATE"
+    return status, delta
+
+
+def inspect_all(
+    tools: list[PublishableTool], config: Config, tmp_root: Path
+) -> dict[str, Path]:
+    staged_paths: dict[str, Path] = {}
+    for tool in tools:
+        stage_dir = tmp_root / tool.name
+        stage_tool(tool, stage_dir, config)
+        tool.status, tool.delta = compute_delta(tool, stage_dir, config.target_repo)
+        staged_paths[tool.name] = stage_dir
+    return staged_paths
+
+
+def unified_diff_text(
+    tool: PublishableTool, stage_dir: Path, target_repo: Path
+) -> str:
+    target_dir = target_repo / tool.name
+    staged_files = list_files(stage_dir, tool.exclude)
+    target_files = list_files(target_dir, tool.exclude)
+    all_keys = sorted(set(staged_files) | set(target_files))
+    chunks: list[str] = []
+
+    for rel in all_keys:
+        in_stage = rel in staged_files
+        in_target = rel in target_files
+        if in_stage and in_target and files_equal(staged_files[rel], target_files[rel]):
+            continue
+        old_lines: list[str] = []
+        new_lines: list[str] = []
+        if in_target:
+            try:
+                old_lines = target_files[rel].read_text(encoding="utf-8").splitlines(keepends=True)
+            except UnicodeDecodeError:
+                chunks.append(f"Binary file modified/removed: {tool.name}/{rel}\n")
+                continue
+        if in_stage:
+            try:
+                new_lines = staged_files[rel].read_text(encoding="utf-8").splitlines(keepends=True)
+            except UnicodeDecodeError:
+                chunks.append(f"Binary file added/modified: {tool.name}/{rel}\n")
+                continue
+        diff = difflib.unified_diff(
+            old_lines,
+            new_lines,
+            fromfile=f"a/{tool.name}/{rel}" if in_target else "/dev/null",
+            tofile=f"b/{tool.name}/{rel}" if in_stage else "/dev/null",
+        )
+        text = "".join(diff)
+        if not text and in_stage and in_target:
+            chunks.append(f"Mode change only: {tool.name}/{rel}\n")
+        else:
+            chunks.append(text)
+    return "".join(chunks)
+
+
+def print_list(tools: list[PublishableTool], config: Config) -> None:
+    if not tools:
+        print(f"No publishable tools found under {config.scan_root()}.")
+        return
+    name_w = max(len(t.name) for t in tools)
+    status_w = max(18, max(len(t.badge()) for t in tools))
+    target_label = config.github_repo or str(config.target_repo)
+    print(f"Target: {target_label} ({config.target_repo})\n")
+    for t in tools:
+        badge = t.badge()
+        print(f"  {t.name:<{name_w}}  {badge:<{status_w}}  {t.description}")
+        if t.status != "NEW":
+            url = config.repo_tool_url(t.name)
+            if url:
+                print(f"  {'':<{name_w}}  {'':<{status_w}}  {url}")
+
+
+def compute_viewport(total: int, cursor: int, scroll: int, visible_rows: int) -> int:
+    """Compute top scroll index keeping cursor visible within visible_rows."""
+    if total <= 0 or visible_rows <= 0:
+        return 0
+    clamped_cursor = max(0, min(cursor, total - 1))
+    max_scroll = max(0, total - visible_rows)
+    next_scroll = max(0, min(scroll, max_scroll))
+    if clamped_cursor < next_scroll:
+        next_scroll = clamped_cursor
+    elif clamped_cursor >= next_scroll + visible_rows:
+        next_scroll = clamped_cursor - visible_rows + 1
+    return max(0, min(next_scroll, max_scroll))
+
+
+def _safe_addnstr(
+    win: "curses._CursesWindow",
+    y: int,
+    x: int,
+    text: str,
+    max_n: int,
+    attr: int = 0,
+) -> None:
+    height, width = win.getmaxyx()
+    if y < 0 or y >= height or x < 0 or x >= width or max_n <= 0:
+        return
+    limit = min(max_n, width - x)
+    if y == height - 1 and x + limit >= width:
+        limit = width - x - 1
+    if limit <= 0:
+        return
+    try:
+        win.addnstr(y, x, text, limit, attr)
+    except curses.error:
+        pass
+
+
+def run_tui(
+    tools: list[PublishableTool],
+    staged_paths: dict[str, Path],
+    config: Config,
+) -> list[PublishableTool]:
+    if not tools:
+        return []
+
+    selected_names: set[str] = set()
+    cursor = 0
+    for idx, t in enumerate(tools):
+        if t.status in {"NEW", "CHANGED"}:
+            cursor = idx
+            break
+    scroll = 0
+    message = ""
+    target_label = config.github_repo or str(config.target_repo)
+
+    def draw(stdscr: "curses._CursesWindow") -> list[PublishableTool]:
+        nonlocal cursor, scroll, message, selected_names
+        if hasattr(curses, "set_escdelay"):
+            curses.set_escdelay(25)
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+
+        has_colors = curses.has_colors()
+        if has_colors:
+            try:
+                curses.use_default_colors()
+                curses.init_pair(1, curses.COLOR_GREEN, -1)
+                curses.init_pair(2, curses.COLOR_YELLOW, -1)
+                curses.init_pair(3, curses.COLOR_CYAN, -1)
+                curses.init_pair(4, curses.COLOR_RED, -1)
+            except curses.error:
+                has_colors = False
+
+        def color(pair_id: int) -> int:
+            return curses.color_pair(pair_id) if has_colors else 0
+
+        name_w = max((len(t.name) for t in tools), default=10)
+        badge_w = max(18, max((len(t.badge()) for t in tools), default=10))
+
+        while True:
+            stdscr.erase()
+            height, width = stdscr.getmaxyx()
+
+            header = f"publish-tool -> {target_label} ({cursor + 1}/{len(tools)})"
+            sub = f"Target checkout: {config.target_repo}"
+            _safe_addnstr(stdscr, 0, 1, header, width - 2, curses.A_BOLD | color(3))
+            _safe_addnstr(stdscr, 1, 1, sub, width - 2, curses.A_DIM)
+
+            visible_rows = max(0, height - 7)
+            scroll = compute_viewport(len(tools), cursor, scroll, visible_rows)
+
+            row = 3
+            for idx in range(scroll, min(len(tools), scroll + visible_rows)):
+                tool = tools[idx]
+                mark = "[x]" if tool.name in selected_names else "[ ]"
+                is_cur = idx == cursor
+                attr = curses.A_REVERSE if is_cur else curses.A_NORMAL
+                badge = tool.badge()
+
+                if tool.status == "NEW":
+                    badge_attr = color(1) | (curses.A_REVERSE if is_cur else curses.A_BOLD)
+                elif tool.status == "CHANGED":
+                    badge_attr = color(2) | (curses.A_REVERSE if is_cur else curses.A_BOLD)
+                else:
+                    badge_attr = curses.A_DIM | (curses.A_REVERSE if is_cur else 0)
+
+                prefix = f" {mark} {tool.name:<{name_w}}  "
+                _safe_addnstr(stdscr, row, 1, prefix, width - 2, attr)
+                col = 1 + len(prefix)
+                if col < width - 2:
+                    _safe_addnstr(
+                        stdscr,
+                        row,
+                        col,
+                        f"{badge:<{badge_w}}",
+                        width - 1 - col,
+                        badge_attr,
+                    )
+                col += badge_w + 2
+                if col < width - 2:
+                    _safe_addnstr(stdscr, row, col, tool.description, width - 1 - col, attr)
+                row += 1
+
+            cur_tool = tools[cursor]
+            detail_y = max(row + 1, height - 4)
+            if detail_y < height - 2:
+                detail = f"Source: {cur_tool.rel_source_dir}"
+                if cur_tool.delta.has_changes:
+                    changed_files = (
+                        [f"+{f}" for f in cur_tool.delta.added]
+                        + [f"~{f}" for f in cur_tool.delta.modified]
+                        + [f"-{f}" for f in cur_tool.delta.deleted]
+                    )
+                    detail += "  |  " + ", ".join(changed_files)
+                _safe_addnstr(stdscr, detail_y, 1, detail, width - 2, curses.A_DIM)
+
+            if message and height >= 3:
+                _safe_addnstr(stdscr, height - 2, 1, message, width - 2, color(4))
+
+            help_line = (
+                "Up/Down: move  Space: select  a: select changed  "
+                "d: diff  Enter: publish  q: quit"
+            )
+            _safe_addnstr(stdscr, height - 1, 1, help_line, width - 2, curses.A_DIM)
+            stdscr.refresh()
+
+            key = stdscr.getch()
+            if key == curses.KEY_RESIZE:
+                continue
+            message = ""
+
+            if key in (ord("q"), KEY_ESC):
+                return []
+            elif key in (curses.KEY_UP, ord("k")):
+                cursor = (cursor - 1) % len(tools)
+            elif key in (curses.KEY_DOWN, ord("j")):
+                cursor = (cursor + 1) % len(tools)
+            elif key == ord(" "):
+                name = tools[cursor].name
+                if name in selected_names:
+                    selected_names.remove(name)
+                else:
+                    selected_names.add(name)
+            elif key == ord("a"):
+                changed = {t.name for t in tools if t.status in {"NEW", "CHANGED"}}
+                if not changed:
+                    message = "No tools have changes to select."
+                elif changed.issubset(selected_names):
+                    selected_names -= changed
+                else:
+                    selected_names |= changed
+            elif key == ord("d"):
+                diff_text = unified_diff_text(
+                    cur_tool, staged_paths[cur_tool.name], config.target_repo
+                )
+                curses.def_prog_mode()
+                curses.endwin()
+                try:
+                    if not diff_text.strip():
+                        print(f"\n{cur_tool.name}: no differences.\n")
+                        try:
+                            input("Press Enter to return...")
+                        except (EOFError, KeyboardInterrupt):
+                            pass
+                    else:
+                        ran_pager = False
+                        try:
+                            pager_cmd = shlex.split(os.environ.get("PAGER") or "less -R")
+                            if pager_cmd:
+                                subprocess.run(pager_cmd, input=diff_text, text=True)
+                                ran_pager = True
+                        except (OSError, ValueError):
+                            ran_pager = False
+                        if not ran_pager:
+                            print(diff_text)
+                            try:
+                                input("Press Enter to return...")
+                            except (EOFError, KeyboardInterrupt):
+                                pass
+                finally:
+                    curses.reset_prog_mode()
+                    stdscr.clear()
+                    stdscr.refresh()
+            elif key in (curses.KEY_ENTER, 10, 13):
+                if not selected_names:
+                    message = (
+                        "Select at least one tool with Space (or press 'a' for all changed)."
+                    )
+                    continue
+                return [t for t in tools if t.name in selected_names]
+
+    return curses.wrapper(draw)
+
+
+def escape_md_cell(text: str) -> str:
+    collapsed = " ".join(text.splitlines()).strip()
+    return re.sub(r"(?<!\\)\|", r"\\|", collapsed)
+
+
+def _extract_tool_name_from_cell(cell: str) -> str:
+    stripped = cell.strip()
+    match = re.match(r"^\[([^\]]+)\]\(", stripped)
+    if match:
+        return match.group(1).strip()
+    return stripped
+
+
+def extract_existing_descriptions(target_repo: Path) -> dict[str, str]:
+    descriptions: dict[str, str] = {}
+    plan_path = target_repo / "README.noslop.json"
+    if plan_path.is_file():
+        try:
+            plan = json.loads(plan_path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            plan = None
+        if isinstance(plan, dict):
+            for section in plan.get("sections", []):
+                if not isinstance(section, dict) or section.get("id") != "tools":
+                    continue
+                for block in section.get("blocks", []):
+                    if not isinstance(block, dict) or block.get("type") != "table":
+                        continue
+                    for row in block.get("rows", []):
+                        if isinstance(row, list) and len(row) >= 2:
+                            name = _extract_tool_name_from_cell(str(row[0]))
+                            desc = str(row[1]).strip()
+                            if name and desc and name not in descriptions:
+                                descriptions[name] = desc
+
+    readme_path = target_repo / "README.md"
+    if readme_path.is_file():
+        try:
+            lines = readme_path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            lines = []
+        for line in lines:
+            s = line.strip()
+            if not (s.startswith("|") and s.endswith("|")):
+                continue
+            cells = [c.strip() for c in re.split(r"(?<!\\)\|", s[1:-1])]
+            if len(cells) < 2:
+                continue
+            if cells[0] in {"Tool", "---"} or set(cells[0]) <= {"-", ":"}:
+                continue
+            name = _extract_tool_name_from_cell(cells[0])
+            desc = cells[1].strip()
+            if name and desc and name not in descriptions:
+                descriptions[name] = desc
+
+    return descriptions
+
+
+def build_readme_rows(
+    config: Config,
+    published_dirs: list[str],
+    tool_by_name: dict[str, PublishableTool],
+    existing_descriptions: dict[str, str],
+) -> list[list[str]]:
+    rows: list[list[str]] = []
+    for name in published_dirs:
+        raw_desc = (
+            tool_by_name[name].description
+            if name in tool_by_name
+            else existing_descriptions.get(name, "")
+        )
+        desc = escape_md_cell(raw_desc)
+        tool_url = config.repo_tool_url(name)
+        zip_url = config.release_zip_url(name)
+        col1 = f"[{name}]({tool_url})" if tool_url else f"[{name}]({name}/)"
+        col3 = f"[{name}.zip]({zip_url})" if zip_url else "-"
+        rows.append([col1, desc, col3])
+    return rows
+
+
+def update_target_readme(
+    config: Config, all_tools: list[PublishableTool]
+) -> list[str]:
+    target_repo = config.target_repo
+    tool_by_name = {t.name: t for t in all_tools}
+    published_dirs = sorted(
+        p.name
+        for p in target_repo.iterdir()
+        if p.is_dir() and not p.name.startswith(".")
+    )
+    existing_descriptions = extract_existing_descriptions(target_repo)
+    rows = build_readme_rows(config, published_dirs, tool_by_name, existing_descriptions)
+
+    plan_path = target_repo / "README.noslop.json"
+    if plan_path.is_file():
+        script = find_noslop_readme_script(config)
+        if script is not None:
+            if not rows:
+                return []
+            orig_text = plan_path.read_text(encoding="utf-8")
+            plan = json.loads(orig_text)
+            for section in plan.get("sections", []):
+                if section.get("id") == "tools":
+                    for block in section.get("blocks", []):
+                        if block.get("type") == "table":
+                            block["rows"] = rows
+                            break
+            plan_path.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
+            try:
+                build_noslop_readme(plan_path, script)
+            except Exception:
+                plan_path.write_text(orig_text, encoding="utf-8")
+                raise
+            updated = ["README.noslop.json"]
+            if (target_repo / "README.md").is_file():
+                updated.append("README.md")
+            return updated
+        print(
+            "publish-tool: noslop readme script not found; "
+            "leaving README.noslop.json unchanged.",
+            file=sys.stderr,
+        )
+
+    readme_path = target_repo / "README.md"
+    if not readme_path.is_file():
+        return []
+    text = readme_path.read_text(encoding="utf-8")
+    start_idx = text.find(TABLE_START)
+    end_idx = text.find(TABLE_END)
+    if start_idx == -1 or end_idx == -1 or start_idx >= end_idx:
+        return []
+
+    if not rows:
+        table = "_No tools published yet._"
+    else:
+        lines = [
+            "| Tool | Description | Download |",
+            "| --- | --- | --- |",
+        ] + [f"| {row[0]} | {row[1]} | {row[2]} |" for row in rows]
+        table = "\n".join(lines)
+
+    updated_text = (
+        f"{text[:start_idx]}{TABLE_START}\n{table}\n{TABLE_END}"
+        f"{text[end_idx + len(TABLE_END):]}"
+    )
+    readme_path.write_text(updated_text, encoding="utf-8")
+    return ["README.md"]
+
+
+def _match_catalog_doc(
+    doc: object,
+    source_repo_res: Path,
+    tools_by_dir: list[tuple[Path, PublishableTool]],
+) -> PublishableTool | None:
+    if not isinstance(doc, str) or not doc.strip():
+        return None
+    expanded = os.path.expanduser(doc.strip())
+    try:
+        doc_path = Path(expanded)
+        if not doc_path.is_absolute():
+            doc_path = source_repo_res / doc_path
+        doc_res = doc_path.resolve()
+    except (OSError, ValueError):
+        return None
+
+    for tool_res, tool in tools_by_dir:
+        if tool_res == source_repo_res:
+            continue
+        if doc_res == tool_res or tool_res in doc_res.parents:
+            return tool
+    return None
+
+
+def update_catalog(
+    config: Config,
+    selected: list[PublishableTool],
+    commit_sha: str,
+) -> list[str]:
+    catalog_path = config.catalog_path
+    if catalog_path is None or not catalog_path.is_file():
+        return []
+
+    today = date.today().isoformat()
+    lines = catalog_path.read_text(encoding="utf-8").splitlines()
+    by_name = {t.name: t for t in selected}
+    source_repo_res = config.source_repo.resolve()
+    tools_by_dir = sorted(
+        ((t.source_dir.resolve(), t) for t in selected),
+        key=lambda pair: len(pair[0].parts),
+        reverse=True,
+    )
+
+    updated_ids: list[str] = []
+    new_lines: list[str] = []
+
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            new_lines.append(line)
+            continue
+        obj = json.loads(stripped)
+        matched: PublishableTool | None = None
+        if obj.get("id") in by_name:
+            matched = by_name[obj["id"]]
+        else:
+            matched = _match_catalog_doc(obj.get("doc"), source_repo_res, tools_by_dir)
+
+        if matched is not None:
+            published_meta: dict[str, str] = {}
+            if config.github_repo:
+                published_meta["repo"] = config.github_repo
+            published_meta["path"] = matched.name
+            tool_url = config.repo_tool_url(matched.name)
+            zip_url = config.release_zip_url(matched.name)
+            if tool_url:
+                published_meta["url"] = tool_url
+            if zip_url:
+                published_meta["release_url"] = zip_url
+            published_meta["last_published_at"] = today
+            published_meta["last_commit"] = commit_sha
+
+            obj["published"] = published_meta
+            obj["updated_at"] = today
+            updated_ids.append(obj.get("id") or matched.name)
+            new_lines.append(json.dumps(obj))
+        else:
+            new_lines.append(line)
+
+    if updated_ids:
+        payload = "\n".join(new_lines) + "\n"
+        tmp_path: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=str(catalog_path.parent),
+                prefix=f".{catalog_path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_file:
+                tmp_path = tmp_file.name
+                tmp_file.write(payload)
+                tmp_file.flush()
+                os.fsync(tmp_file.fileno())
+            shutil.copymode(str(catalog_path), tmp_path)
+            os.replace(tmp_path, str(catalog_path))
+        except Exception:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+            raise
+    return updated_ids
+
+
+def git(
+    repo: Path, *args: str, check: bool = True
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", *args],
+        cwd=str(repo),
+        text=True,
+        capture_output=True,
+        check=check,
+    )
+
+
+def _format_cmd_error(err: subprocess.CalledProcessError) -> str:
+    combined = ((err.stdout or "") + "\n" + (err.stderr or "")).strip()
+    return combined or str(err)
+
+
+def _print_publish_summary(selected: list[PublishableTool], target_label: str) -> None:
+    print(f"\nReady to publish {len(selected)} tool(s) to {target_label}:")
+    for t in selected:
+        print(f"  - {t.name} [{t.status}: {t.delta.summary()}]")
+        for f in t.delta.added:
+            print(f"      + {f}")
+        for f in t.delta.modified:
+            print(f"      ~ {f}")
+        for f in t.delta.deleted:
+            print(f"      - {f}")
+
+
+def publish_selected(
+    selected: list[PublishableTool],
+    all_tools: list[PublishableTool],
+    staged_paths: dict[str, Path],
+    config: Config,
+    tmp_root: Path,
+    dry_run: bool,
+    assume_yes: bool,
+) -> int:
+    target_repo = config.target_repo
+    target_label = config.github_repo or str(target_repo)
+
+    if dry_run:
+        _print_publish_summary(selected, target_label)
+        print("\nDry run: no files were written or pushed.")
+        return 0
+
+    try:
+        current_branch = git(
+            target_repo, "rev-parse", "--abbrev-ref", "HEAD"
+        ).stdout.strip()
+    except subprocess.CalledProcessError as err:
+        print(
+            f"Error inspecting branch in {target_repo}:\n{_format_cmd_error(err)}",
+            file=sys.stderr,
+        )
+        return 1
+
+    if current_branch != config.branch:
+        print(
+            f"Error: {target_repo} is on branch {current_branch!r}, "
+            f"expected {config.branch!r}.",
+            file=sys.stderr,
+        )
+        return 1
+
+    try:
+        status_out = git(target_repo, "status", "--porcelain").stdout.strip()
+    except subprocess.CalledProcessError as err:
+        print(
+            f"Error checking git status in {target_repo}:\n{_format_cmd_error(err)}",
+            file=sys.stderr,
+        )
+        return 1
+
+    if status_out:
+        print(
+            f"Error: {target_repo} has uncommitted changes. Clean or commit them first:\n{status_out}",
+            file=sys.stderr,
+        )
+        return 1
+
+    head_before = git(target_repo, "rev-parse", "HEAD", check=False).stdout.strip()
+    print(f"\nSyncing {target_repo} with {config.remote}/{config.branch}...")
+    try:
+        git(target_repo, "pull", "--ff-only", config.remote, config.branch)
+    except subprocess.CalledProcessError as err:
+        print(
+            f"git pull failed:\n{_format_cmd_error(err)}\n"
+            f"Recovery: inspect {target_repo} with 'git -C {target_repo} status' "
+            f"and reconcile with {config.remote}/{config.branch}.",
+            file=sys.stderr,
+        )
+        return 1
+
+    head_after = git(target_repo, "rev-parse", "HEAD", check=False).stdout.strip()
+    if head_after != head_before:
+        try:
+            staged_paths = inspect_all(selected, config, tmp_root)
+        except (FileNotFoundError, ManifestError, RuntimeError) as err:
+            print(f"publish-tool: {err}", file=sys.stderr)
+            return 1
+
+    _print_publish_summary(selected, target_label)
+
+    if not assume_yes:
+        while True:
+            try:
+                ans = input("\nPublish and push? [y/N/d(iff)] ").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                print("\nCancelled.")
+                return 0
+            if ans == "d":
+                for t in selected:
+                    diff_text = unified_diff_text(
+                        t, staged_paths[t.name], target_repo
+                    )
+                    print(diff_text or f"({t.name}: no diff)\n")
+                continue
+            if ans in ("y", "yes"):
+                break
+            print("Cancelled.")
+            return 0
+
+    for t in selected:
+        dest = target_repo / t.name
+        if dest.is_symlink():
+            dest.unlink()
+        elif dest.exists():
+            shutil.rmtree(dest)
+        shutil.copytree(staged_paths[t.name], dest)
+
+    try:
+        updated_readmes = update_target_readme(config, all_tools)
+    except Exception as err:
+        print(
+            f"Error updating target README in {target_repo}: {err}\n"
+            f"Recovery: run 'git -C {target_repo} status' and reset partial changes if needed.",
+            file=sys.stderr,
+        )
+        return 1
+
+    add_targets = [t.name for t in selected] + updated_readmes
+    try:
+        if not git(target_repo, "status", "--porcelain").stdout.strip():
+            print("No changes to commit after syncing.")
+            return 0
+
+        git(target_repo, "add", "-A", "--", *add_targets)
+        if git(target_repo, "diff", "--cached", "--quiet", check=False).returncode == 0:
+            print("No changes to commit after syncing.")
+            return 0
+
+        names = ", ".join(t.name for t in selected)
+        git(target_repo, "commit", "-m", f"Publish {names}")
+    except subprocess.CalledProcessError as err:
+        print(
+            f"git commit failed:\n{_format_cmd_error(err)}\n"
+            f"Recovery: inspect {target_repo} with 'git -C {target_repo} status' "
+            f"and run 'git -C {target_repo} reset' / clean partial edits.",
+            file=sys.stderr,
+        )
+        return 1
+
+    print(f"Pushing to {config.remote}/{config.branch}...")
+    try:
+        git(target_repo, "push", config.remote, config.branch)
+    except subprocess.CalledProcessError as err:
+        print(
+            f"git push failed:\n{_format_cmd_error(err)}\n"
+            f"Recovery: a local commit was created in {target_repo}. "
+            f"Retry 'git -C {target_repo} push {config.remote} {config.branch}' "
+            f"or reset with 'git -C {target_repo} reset --hard {config.remote}/{config.branch}'.",
+            file=sys.stderr,
+        )
+        return 1
+
+    commit_sha = git(target_repo, "rev-parse", "--short", "HEAD").stdout.strip()
+
+    updated_catalog: list[str] = []
+    try:
+        updated_catalog = update_catalog(config, selected, commit_sha)
+    except Exception as err:
+        print(
+            f"Warning: push succeeded ({commit_sha}), but updating catalog failed: {err}",
+            file=sys.stderr,
+        )
+
+    if config.github_repo:
+        print("\nPushed. GitHub Actions will zip and update the release(s) shortly:")
+        print(f"  Actions:  https://github.com/{config.github_repo}/actions")
+        for t in selected:
+            print(f"  {t.name}:")
+            print(f"    Repo: {config.repo_tool_url(t.name)}")
+            print(f"    Zip:  {config.release_zip_url(t.name)}")
+    else:
+        print(f"\nPushed to {config.remote}/{config.branch} ({commit_sha}).")
+        for t in selected:
+            print(f"  {t.name}: {target_repo / t.name}")
+    if updated_catalog:
+        print(
+            f"  Catalog:  updated published metadata for {', '.join(updated_catalog)}"
+        )
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="publish-tool",
+        description="Publish opt-in tools from a source repository to a public monorepo.",
+    )
+    parser.add_argument("tools", nargs="*", help="Tool names to publish (omit for TUI).")
+    parser.add_argument(
+        "-l", "--list", action="store_true", help="List publishable tools and status."
+    )
+    parser.add_argument("--diff", metavar="TOOL", help="Show unified diff for a tool.")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview changes without modifying the target repository.",
+    )
+    parser.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        help="Skip confirmation prompt (only with explicit tool names).",
+    )
+    parser.add_argument("--config", type=str, default=None, help="Path to JSON config file.")
+    parser.add_argument("--source", type=str, default=None, help="Path to source repository.")
+    parser.add_argument(
+        "--target", type=str, default=None, help="Path to target repository checkout."
+    )
+    parser.add_argument(
+        "--repo", type=str, default=None, help="GitHub repository slug (owner/repo)."
+    )
+    parser.add_argument(
+        "--scan-dir",
+        type=str,
+        default=None,
+        help="Directory inside source repo to scan for manifests (default: .).",
+    )
+    parser.add_argument(
+        "--branch", type=str, default=None, help="Target git branch (default: main)."
+    )
+    parser.add_argument(
+        "--remote", type=str, default=None, help="Target git remote (default: origin)."
+    )
+    parser.add_argument(
+        "--catalog", type=str, default=None, help="Path to optional catalog JSONL file."
+    )
+    return parser
+
+
+def main(argv: list[str]) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        config = load_config(args)
+    except ConfigError as err:
+        print(f"publish-tool: {err}", file=sys.stderr)
+        return 1
+
+    try:
+        tools = discover_tools(config)
+    except ManifestError as err:
+        print(f"publish-tool: {err}", file=sys.stderr)
+        return 1
+
+    if not tools:
+        print(
+            f"No publish.json manifests found under {config.scan_root()}.",
+            file=sys.stderr,
+        )
+        return 1
+
+    by_name = {t.name: t for t in tools}
+    req_names = list(dict.fromkeys(args.tools))
+
+    if args.diff:
+        if args.diff not in by_name:
+            print(
+                f"Unknown tool: {args.diff}. Available: {', '.join(by_name)}",
+                file=sys.stderr,
+            )
+            return 1
+    elif not args.list and req_names:
+        missing = [n for n in req_names if n not in by_name]
+        if missing:
+            print(
+                f"Unknown tool(s): {', '.join(missing)}. Available: {', '.join(by_name)}",
+                file=sys.stderr,
+            )
+            return 1
+
+    if args.diff:
+        tools_to_inspect = [by_name[args.diff]]
+    elif args.list or not req_names:
+        tools_to_inspect = tools
+    else:
+        tools_to_inspect = [by_name[n] for n in req_names]
+
+    with tempfile.TemporaryDirectory(prefix="publish-tool-") as tmp:
+        tmp_root = Path(tmp)
+        try:
+            staged_paths = inspect_all(tools_to_inspect, config, tmp_root)
+        except (FileNotFoundError, ManifestError, RuntimeError) as err:
+            print(f"publish-tool: {err}", file=sys.stderr)
+            return 1
+
+        if args.list:
+            print_list(tools, config)
+            return 0
+
+        if args.diff:
+            diff_text = unified_diff_text(
+                by_name[args.diff], staged_paths[args.diff], config.target_repo
+            )
+            print(diff_text if diff_text else f"{args.diff}: no differences.")
+            return 0
+
+        if req_names:
+            selected = [by_name[n] for n in req_names]
+        else:
+            if not sys.stdin.isatty() or not sys.stdout.isatty():
+                print_list(tools, config)
+                return 0
+            selected = run_tui(tools, staged_paths, config)
+            if not selected:
+                return 0
+
+        return publish_selected(
+            selected=selected,
+            all_tools=tools,
+            staged_paths=staged_paths,
+            config=config,
+            tmp_root=tmp_root,
+            dry_run=args.dry_run,
+            assume_yes=args.yes and bool(req_names),
+        )
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

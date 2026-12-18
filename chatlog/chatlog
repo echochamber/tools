@@ -1,0 +1,2360 @@
+#!/usr/bin/env python3
+"""chatlog: Progressive-disclosure session log search across Claude Code, Codex, and Antigravity.
+
+Design invariants:
+- Pure Python 3 stdlib + sqlite3 (FTS5) + rg (for --include-tools); optional auto-idle
+  embedding daemon runs separately inside ~/.cache/chatlog/embed-venv.
+- Never follows symlinks under ~/.claude/projects/ or Antigravity brain directories.
+- Decouples fast metadata queries (stats, find) from full transcript turn indexing (grep, index).
+- Lazy incremental SQLite FTS5 cache (~/.cache/chatlog/index.sqlite) with WAL mode, fcntl.flock
+  serialization, and (inode, mtime_ns, size, parsed_byte_offset) tailing sliced to last newline.
+- Defaults to interactive human sessions only (hides subagents, temp-directory bot runs, and
+  configured lead sessions).
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import contextlib
+import fcntl
+import json
+import os
+import re
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Sequence
+from urllib.parse import unquote
+
+HOME = Path.home()
+CACHE_DIR = HOME / ".cache" / "chatlog"
+CONFIG_DIR = HOME / ".config" / "chatlog"
+DEFAULT_CONFIG_PATH = CONFIG_DIR / "config.json"
+DEFAULT_DB_PATH = CACHE_DIR / "index.sqlite"
+DEFAULT_LOCK_PATH = CACHE_DIR / "index.lock"
+DEFAULT_EMBED_DB_PATH = CACHE_DIR / "embeddings.sqlite"
+DEFAULT_EMBED_LOCK_PATH = CACHE_DIR / "embed.lock"
+DEFAULT_EMBED_SOCK_PATH = CACHE_DIR / "embed.sock"
+DEFAULT_EMBED_PID_PATH = CACHE_DIR / "embed.pid"
+DEFAULT_EMBED_LOG_PATH = CACHE_DIR / "daemon.log"
+DEFAULT_EMBED_VENV_PYTHON = CACHE_DIR / "embed-venv" / "bin" / "python"
+EMBED_DAEMON_SCRIPT = Path(__file__).resolve().parent / "embed_daemon.py"
+
+DEFAULT_EMBED_MODEL = "BAAI/bge-small-en-v1.5"
+DEFAULT_EMBED_IDLE_TIMEOUT = 600
+DEFAULT_BOT_PATH_PATTERNS = ("/tmp/", "/private/tmp/", "/var/folders/")
+
+CLAUDE_PROJECTS = HOME / ".claude" / "projects"
+CLAUDE_HISTORY = HOME / ".claude" / "history.jsonl"
+CLAUDE_DESKTOP = HOME / "Library" / "Application Support" / "Claude" / "claude-code-sessions"
+CODEX_DIR = HOME / ".codex"
+AGY_ROOTS = (HOME / ".gemini" / "antigravity", HOME / ".gemini" / "antigravity-cli")
+# Bump to force a one-time re-parse of Antigravity transcripts only (Claude and Codex
+# turns stay cached). 2: parse the USER_INPUT / PLANNER_RESPONSE step format.
+AGY_PARSER_VERSION = 2
+# Bump to reclassify Claude session roles (and legacy Desktop summaries) without wiping turns.
+CLAUDE_ROLE_VERSION = 1
+
+PARSER_VERSION = 1
+_REGEX_META_CHARS = frozenset("^$*+?[](){}|\\")
+_ISO_FRAC_RE = re.compile(r"\.(\d+)")
+_CLAUDE_SKIP_PREFIX_RE = re.compile(
+    rb'^\s*\{(?:"type"\s*:\s*"(?:api-request|attachment|data-flow-|file-history-|queue-operation)|'
+    rb'"parentUuid"\s*:\s*(?:"[^"]*"|null)\s*,\s*"isSidechain"\s*:\s*(?:true|false)\s*,\s*"attachment"\s*:\s*\{)'
+)
+
+
+def _ensure_private_dir(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    if path in (Path("/"), Path("/tmp"), Path("/private/tmp"), HOME):
+        return
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+
+
+def _chmod_0600(path: Path) -> None:
+    try:
+        if path.exists() and not path.is_symlink():
+            os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def _compile_lead_patterns(patterns: Sequence[str]) -> list[re.Pattern[str]]:
+    compiled: list[re.Pattern[str]] = []
+    for pat in patterns:
+        if not pat:
+            continue
+        try:
+            compiled.append(re.compile(pat))
+        except re.error as e:
+            print(f"chatlog: warning: ignoring invalid lead_title_patterns regex '{pat}': {e}", file=sys.stderr)
+    return compiled
+
+
+def _matches_bot_path(project_or_cwd: str, patterns: Sequence[str]) -> bool:
+    if not project_or_cwd or not patterns:
+        return False
+    if project_or_cwd.startswith("/"):
+        norm = project_or_cwd if project_or_cwd.endswith("/") else project_or_cwd + "/"
+        for pat in patterns:
+            if not pat:
+                continue
+            if pat in norm or pat in project_or_cwd:
+                return True
+            if any(c in pat for c in _REGEX_META_CHARS):
+                try:
+                    if re.search(pat, project_or_cwd):
+                        return True
+                except re.error:
+                    pass
+        return False
+
+    # Before turn parsing discovers the real cwd, Claude project dirs use dash-joined slugs.
+    if project_or_cwd.startswith("-"):
+        for pat in patterns:
+            if not pat or any(c in pat for c in _REGEX_META_CHARS) or not pat.startswith("/"):
+                continue
+            stripped = pat.strip("/")
+            if not stripped:
+                continue
+            slug_pat = "-" + stripped.replace("/", "-")
+            if project_or_cwd == slug_pat or project_or_cwd.startswith(slug_pat + "-"):
+                return True
+            if "/" in stripped and (project_or_cwd.endswith(slug_pat) or f"{slug_pat}-" in project_or_cwd):
+                return True
+    return False
+
+
+def classify_claude_role(
+    title: str | None,
+    cwd: str | None,
+    cfg: dict[str, Any] | None = None,
+    lead_rxs: Sequence[re.Pattern[str]] | None = None,
+) -> str:
+    """Classify a non-subagent Claude session as 'lead', 'bot', or 'interactive'."""
+    if cfg is None:
+        cfg = load_config()
+    if lead_rxs is None:
+        lead_rxs = _compile_lead_patterns(cfg.get("lead_title_patterns") or ())
+    t = (title or "").strip()
+    if t and any(rx.search(t) for rx in lead_rxs):
+        return "lead"
+    if _matches_bot_path(cwd or "", cfg.get("bot_path_patterns") or ()):
+        return "bot"
+    return "interactive"
+
+
+def parse_since(spec: str | None) -> float | None:
+    if not spec:
+        return None
+    m = re.fullmatch(r"(\d+)([mhdw])", spec.strip().lower())
+    if not m:
+        raise ValueError(f"Invalid --since value '{spec}' (expected e.g. 6h, 14d, 4w)")
+    mult = {"m": 60, "h": 3600, "d": 86400, "w": 604800}[m.group(2)]
+    return time.time() - int(m.group(1)) * mult
+
+
+def fmt_ts(ts: float | None) -> str:
+    if not ts:
+        return "unknown"
+    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
+
+
+def fmt_ago(ts: float | None) -> str:
+    if not ts:
+        return "?"
+    s = max(0.0, time.time() - ts)
+    if s < 3600:
+        return f"{int(s // 60)}m"
+    if s < 172800:
+        return f"{s / 3600:.1f}h"
+    return f"{int(s // 86400)}d"
+
+
+def human_bytes(n: int | float) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024:
+            return f"{n:.1f}{unit}"
+        n /= 1024.0
+    return f"{n:.1f}TB"
+
+
+def shorten_home(s: str | None) -> str:
+    if not s:
+        return ""
+    h = str(HOME)
+    return s.replace(h, "~", 1) if s.startswith(h) else s
+
+
+def open_db(db_path: Path | None = None) -> sqlite3.Connection:
+    path = db_path or DEFAULT_DB_PATH
+    _ensure_private_dir(path.parent)
+    conn = sqlite3.connect(str(path), timeout=15.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA busy_timeout=10000")
+    ensure_schema(conn)
+    _chmod_0600(path)
+    return conn
+
+
+def ensure_schema(conn: sqlite3.Connection) -> None:
+    cur_ver = conn.execute("PRAGMA user_version").fetchone()[0]
+    if cur_ver != PARSER_VERSION:
+        conn.executescript(
+            """
+            DROP TRIGGER IF EXISTS turns_ai;
+            DROP TRIGGER IF EXISTS turns_ad;
+            DROP TRIGGER IF EXISTS turns_au;
+            DROP TABLE IF EXISTS turns_fts;
+            DROP TABLE IF EXISTS turns;
+            DROP TABLE IF EXISTS sessions;
+            DROP TABLE IF EXISTS desktop_cache;
+            DROP TABLE IF EXISTS history_prompts;
+            DROP TABLE IF EXISTS file_state;
+            """
+        )
+        conn.executescript(
+            f"""
+            CREATE TABLE file_state (
+                key TEXT PRIMARY KEY,
+                mtime_ns INTEGER NOT NULL,
+                size INTEGER NOT NULL
+            );
+
+            CREATE TABLE desktop_cache (
+                path TEXT PRIMARY KEY,
+                mtime_ns INTEGER NOT NULL,
+                size INTEGER NOT NULL,
+                cli_session_id TEXT,
+                prior_ids_json TEXT,
+                title TEXT,
+                summary TEXT,
+                cwd TEXT,
+                last_activity_at REAL
+            );
+
+            CREATE TABLE history_prompts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                ts REAL,
+                project TEXT,
+                display TEXT NOT NULL
+            );
+            CREATE INDEX idx_hp_sid ON history_prompts(session_id);
+            CREATE INDEX idx_hp_ts ON history_prompts(ts DESC);
+
+            CREATE TABLE sessions (
+                source TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                path TEXT,
+                inode INTEGER DEFAULT 0,
+                mtime_ns INTEGER DEFAULT 0,
+                size INTEGER DEFAULT 0,
+                parsed_byte_offset INTEGER DEFAULT 0,
+                project TEXT DEFAULT '',
+                title TEXT DEFAULT '',
+                summary TEXT DEFAULT '',
+                first_prompt TEXT DEFAULT '',
+                role TEXT DEFAULT 'interactive',
+                created_at REAL DEFAULT 0,
+                updated_at REAL DEFAULT 0,
+                transcript_exists INTEGER DEFAULT 0,
+                PRIMARY KEY (source, session_id)
+            );
+            CREATE INDEX idx_sess_updated ON sessions(updated_at DESC);
+            CREATE INDEX idx_sess_role ON sessions(source, role, updated_at DESC);
+
+            CREATE TABLE turns (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                ts REAL,
+                speaker TEXT NOT NULL,
+                text TEXT NOT NULL
+            );
+            CREATE INDEX idx_turns_sess ON turns(source, session_id, seq);
+
+            CREATE VIRTUAL TABLE turns_fts USING fts5(
+                text,
+                content='turns',
+                content_rowid='id',
+                tokenize='unicode61'
+            );
+
+            CREATE TRIGGER turns_ai AFTER INSERT ON turns BEGIN
+                INSERT INTO turns_fts(rowid, text) VALUES (new.id, new.text);
+            END;
+            CREATE TRIGGER turns_ad AFTER DELETE ON turns BEGIN
+                INSERT INTO turns_fts(turns_fts, rowid, text) VALUES ('delete', old.id, old.text);
+            END;
+            CREATE TRIGGER turns_au AFTER UPDATE ON turns BEGIN
+                INSERT INTO turns_fts(turns_fts, rowid, text) VALUES ('delete', old.id, old.text);
+                INSERT INTO turns_fts(rowid, text) VALUES (new.id, new.text);
+            END;
+
+            PRAGMA user_version = {PARSER_VERSION};
+            """
+        )
+        conn.commit()
+
+
+class RefreshLock:
+    def __init__(self, lock_path: Path | None = None) -> None:
+        self.lock_path = lock_path or DEFAULT_LOCK_PATH
+        self._fh = None
+
+    def __enter__(self) -> None:
+        _ensure_private_dir(self.lock_path.parent)
+        self._fh = open(self.lock_path, "w")
+        _chmod_0600(self.lock_path)
+        fcntl.flock(self._fh.fileno(), fcntl.LOCK_EX)
+
+    def __exit__(self, *_exc: Any) -> None:
+        if self._fh is not None:
+            try:
+                fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
+            finally:
+                self._fh.close()
+                self._fh = None
+
+
+def _iso_to_ts(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        return val / 1000.0 if val > 1e12 else float(val)
+    if isinstance(val, str):
+        s = val.strip()
+        if s.endswith(("Z", "z")):
+            s = s[:-1] + "+00:00"
+        # Python 3.9 fromisoformat rejects fractional seconds other than 3 or 6 digits.
+        s = _ISO_FRAC_RE.sub(lambda m: "." + m.group(1)[:6].ljust(6, "0"), s, count=1)
+        try:
+            return datetime.fromisoformat(s).timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def _extract_text_content(content: Any) -> str:
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "text":
+                t = item.get("text")
+                if isinstance(t, str) and t.strip():
+                    parts.append(t.strip())
+        return "\n".join(parts).strip()
+    return ""
+
+
+def _read_complete_slice(path_str: str, start_offset: int) -> tuple[bytes, int] | None:
+    """Read bytes from start_offset sliced to the last newline to skip half-flushed writes."""
+    try:
+        with open(path_str, "rb") as f:
+            f.seek(start_offset)
+            chunk = f.read()
+    except OSError:
+        return None
+    if not chunk:
+        return None
+    last_nl = chunk.rfind(b"\n")
+    if last_nl == -1:
+        return None
+    complete = chunk[: last_nl + 1]
+    return complete, start_offset + len(complete)
+
+
+def parse_claude_slice(args: tuple[str, int, int]) -> dict[str, Any]:
+    """Worker-safe incremental parser for a Claude .jsonl file starting at byte_offset."""
+    path_str, start_offset, start_seq = args
+    turns: list[tuple[int, float | None, str, str]] = []
+    meta: dict[str, Any] = {"title": None, "cwd": None, "first_prompt": None, "new_offset": start_offset}
+    sliced = _read_complete_slice(path_str, start_offset)
+    if sliced is None:
+        return {"path": path_str, "turns": [], "meta": meta}
+    complete, meta["new_offset"] = sliced
+
+    seq = start_seq
+    for raw_line in complete.splitlines():
+        if not raw_line:
+            continue
+        if _CLAUDE_SKIP_PREFIX_RE.match(raw_line[:160]):
+            continue
+        try:
+            obj = json.loads(raw_line)
+        except ValueError:
+            continue
+        t = obj.get("type")
+        for k in ("customTitle", "agentName", "aiTitle"):
+            if obj.get(k):
+                if k != "aiTitle" or not meta["title"]:
+                    meta["title"] = str(obj[k])
+        if obj.get("cwd") and not meta["cwd"]:
+            meta["cwd"] = str(obj["cwd"])
+
+        if t not in ("user", "assistant"):
+            continue
+        if obj.get("isMeta") or obj.get("isCompactSummary"):
+            continue
+        msg = obj.get("message")
+        if not isinstance(msg, dict):
+            continue
+        text = _extract_text_content(msg.get("content"))
+        if not text:
+            continue
+        if t == "user" and (
+            text.startswith("This session is being continued from a previous conversation")
+            or text.startswith("<command-message>")
+            or text.startswith("<local-command-")
+        ):
+            continue
+        ts = _iso_to_ts(obj.get("timestamp"))
+        if t == "user" and not meta["first_prompt"]:
+            meta["first_prompt"] = text[:300]
+        turns.append((seq, ts, t, text))
+        seq += 1
+
+    return {"path": path_str, "turns": turns, "meta": meta}
+
+
+def parse_codex_slice(args: tuple[str, int, int]) -> dict[str, Any]:
+    """Worker-safe incremental parser for a Codex rollout .jsonl file."""
+    path_str, start_offset, start_seq = args
+    turns: list[tuple[int, float | None, str, str]] = []
+    meta: dict[str, Any] = {"new_offset": start_offset}
+    sliced = _read_complete_slice(path_str, start_offset)
+    if sliced is None:
+        return {"path": path_str, "turns": [], "meta": meta}
+    complete, meta["new_offset"] = sliced
+
+    seq = start_seq
+    for raw_line in complete.splitlines():
+        if not raw_line:
+            continue
+        try:
+            obj = json.loads(raw_line)
+        except ValueError:
+            continue
+        ts = _iso_to_ts(obj.get("timestamp"))
+        otype = obj.get("type")
+        payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
+        if otype == "response_item" and payload.get("type") == "message":
+            role = payload.get("role")
+            if role in ("user", "assistant"):
+                parts = []
+                for c in payload.get("content") or []:
+                    if isinstance(c, dict) and c.get("type") in ("input_text", "output_text", "text"):
+                        txt = c.get("text")
+                        if isinstance(txt, str) and txt.strip():
+                            parts.append(txt.strip())
+                text = "\n".join(parts).strip()
+                if text and not text.startswith("<environment_context>") and not text.startswith("# AGENTS.md"):
+                    turns.append((seq, ts, role, text))
+                    seq += 1
+        elif otype == "event_msg" and payload.get("type") in ("user_message", "agent_message"):
+            role = "user" if payload["type"] == "user_message" else "assistant"
+            txt = payload.get("message")
+            if isinstance(txt, str) and txt.strip():
+                turns.append((seq, ts, role, txt.strip()))
+                seq += 1
+
+    return {"path": path_str, "turns": turns, "meta": meta}
+
+
+_AGY_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
+_AGY_WRAPPER_RE = re.compile(r"<([A-Z_]{4,})>.*?</\1>", re.S)
+
+
+def _agy_user_text(content: str) -> str:
+    """Return what the person typed: the <USER_REQUEST> body, without the injected
+    <ADDITIONAL_METADATA>, <USER_SETTINGS_CHANGE> and <SKILL> blocks that sit beside it."""
+    m = _AGY_REQUEST_RE.search(content)
+    if m:
+        return m.group(1).strip()
+    return _AGY_WRAPPER_RE.sub("", content).strip()
+
+
+def parse_agy_slice(args: tuple[str, int, int]) -> dict[str, Any]:
+    """Worker-safe incremental parser for an Antigravity compact transcript.jsonl file."""
+    path_str, start_offset, start_seq = args
+    turns: list[tuple[int, float | None, str, str]] = []
+    meta: dict[str, Any] = {"first_prompt": None, "new_offset": start_offset}
+    sliced = _read_complete_slice(path_str, start_offset)
+    if sliced is None:
+        return {"path": path_str, "turns": [], "meta": meta}
+    complete, meta["new_offset"] = sliced
+
+    seq = start_seq
+    for raw_line in complete.splitlines():
+        if not raw_line:
+            continue
+        try:
+            obj = json.loads(raw_line)
+        except ValueError:
+            continue
+        step_type = obj.get("type") or ""
+        ts = _iso_to_ts(obj.get("timestamp") or obj.get("created_at"))
+        text = ""
+        # Current format: one step per line, keyed by `type`. Only USER_INPUT and
+        # PLANNER_RESPONSE carry prose; GENERIC (tool output), SYSTEM_MESSAGE, CHECKPOINT
+        # and ERROR_MESSAGE steps are skipped like tool blobs in the other parsers.
+        if step_type == "USER_INPUT":
+            speaker = "user"
+            if isinstance(obj.get("content"), str):
+                text = _agy_user_text(obj["content"])
+        elif step_type == "PLANNER_RESPONSE":
+            speaker = "assistant"
+            if isinstance(obj.get("content"), str):
+                text = obj["content"].strip()
+        else:
+            # Older role-keyed format.
+            role = obj.get("role") or step_type
+            if role not in ("user", "assistant", "model"):
+                continue
+            speaker = "user" if role == "user" else "assistant"
+            if isinstance(obj.get("text"), str):
+                text = obj["text"].strip()
+            elif isinstance(obj.get("content"), (str, list)):
+                text = _extract_text_content(obj["content"])
+            elif isinstance(obj.get("message"), dict):
+                text = _extract_text_content(obj["message"].get("content"))
+        if not text:
+            continue
+        if speaker == "user" and not meta["first_prompt"]:
+            meta["first_prompt"] = text[:300]
+        turns.append((seq, ts, speaker, text))
+        seq += 1
+
+    return {"path": path_str, "turns": turns, "meta": meta}
+
+
+def _format_post_turn_summary(summary: Any) -> str:
+    if summary is None:
+        return ""
+    if isinstance(summary, str):
+        return summary
+    if isinstance(summary, dict):
+        body = summary.get("summary") or summary.get("status_detail")
+        if isinstance(body, str) and body.strip():
+            text = body.strip()
+            cat = summary.get("status_category")
+            if isinstance(cat, str) and cat.strip() and not text.lower().startswith(cat.strip().lower()):
+                return f"[{cat.strip()}] {text}"
+            return text
+        return json.dumps(summary)
+    return json.dumps(summary)
+
+
+def _reclassify_claude_roles_if_version_changed(
+    conn: sqlite3.Connection,
+    cfg: dict[str, Any],
+    lead_rxs: Sequence[re.Pattern[str]],
+) -> None:
+    row = conn.execute("SELECT mtime_ns FROM file_state WHERE key = 'claude_role_version'").fetchone()
+    if row and row["mtime_ns"] == CLAUDE_ROLE_VERSION:
+        return
+
+    # Upgrade previously cached raw-JSON Desktop summaries without forcing disk re-reads.
+    for r in conn.execute("SELECT path, summary FROM desktop_cache WHERE summary LIKE '{%'").fetchall():
+        try:
+            parsed = json.loads(r["summary"])
+        except ValueError:
+            continue
+        if isinstance(parsed, dict):
+            formatted = _format_post_turn_summary(parsed)
+            if formatted != r["summary"]:
+                conn.execute("UPDATE desktop_cache SET summary = ? WHERE path = ?", (formatted, r["path"]))
+                conn.execute(
+                    "UPDATE sessions SET summary = ? WHERE source = 'claude' AND summary = ?",
+                    (formatted, r["summary"]),
+                )
+
+    for r in conn.execute("SELECT session_id, title, project, role FROM sessions WHERE source = 'claude'").fetchall():
+        new_role = classify_claude_role(r["title"], r["project"], cfg, lead_rxs)
+        if new_role != r["role"]:
+            conn.execute(
+                "UPDATE sessions SET role = ? WHERE source = 'claude' AND session_id = ?",
+                (new_role, r["session_id"]),
+            )
+    conn.execute(
+        "INSERT OR REPLACE INTO file_state(key, mtime_ns, size) VALUES ('claude_role_version', ?, 0)",
+        (CLAUDE_ROLE_VERSION,),
+    )
+
+
+def sync_claude_metadata(
+    conn: sqlite3.Connection,
+    projects_dir: Path = CLAUDE_PROJECTS,
+    history_path: Path = CLAUDE_HISTORY,
+    desktop_dir: Path = CLAUDE_DESKTOP,
+    cfg: dict[str, Any] | None = None,
+) -> None:
+    if cfg is None:
+        cfg = load_config()
+    lead_rxs = _compile_lead_patterns(cfg.get("lead_title_patterns") or ())
+    _reclassify_claude_roles_if_version_changed(conn, cfg, lead_rxs)
+
+    # 1. Sync history.jsonl only if mtime/size changed
+    if history_path.is_file() and not history_path.is_symlink():
+        st = history_path.stat()
+        row = conn.execute("SELECT mtime_ns, size FROM file_state WHERE key = 'claude_history'").fetchone()
+        if not row or row["mtime_ns"] != st.st_mtime_ns or row["size"] != st.st_size:
+            conn.execute("DELETE FROM history_prompts")
+            batch: list[tuple[str, float | None, str, str]] = []
+            with open(history_path, "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    try:
+                        d = json.loads(line)
+                    except ValueError:
+                        continue
+                    sid = d.get("sessionId")
+                    disp = d.get("display")
+                    if sid and isinstance(disp, str) and disp.strip():
+                        batch.append((sid, _iso_to_ts(d.get("timestamp")), d.get("project") or "", disp.strip()))
+            conn.executemany(
+                "INSERT INTO history_prompts(session_id, ts, project, display) VALUES (?, ?, ?, ?)",
+                batch,
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO file_state(key, mtime_ns, size) VALUES ('claude_history', ?, ?)",
+                (st.st_mtime_ns, st.st_size),
+            )
+
+    # 2. Incrementally sync Desktop local_*.json metadata
+    if desktop_dir.is_dir():
+        cached = {
+            r["path"]: (r["mtime_ns"], r["size"])
+            for r in conn.execute("SELECT path, mtime_ns, size FROM desktop_cache").fetchall()
+        }
+        seen_desk: set[str] = set()
+        for p in desktop_dir.rglob("local_*.json"):
+            if p.is_symlink() or not p.is_file():
+                continue
+            ps = str(p)
+            seen_desk.add(ps)
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            if cached.get(ps) == (st.st_mtime_ns, st.st_size):
+                continue
+            try:
+                d = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+            except (OSError, ValueError):
+                continue
+            summary = _format_post_turn_summary(d.get("postTurnSummary"))
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO desktop_cache
+                (path, mtime_ns, size, cli_session_id, prior_ids_json, title, summary, cwd, last_activity_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ps,
+                    st.st_mtime_ns,
+                    st.st_size,
+                    d.get("cliSessionId"),
+                    json.dumps(d.get("priorCliSessionIds") or []),
+                    d.get("title") or "",
+                    summary,
+                    d.get("cwd") or "",
+                    _iso_to_ts(d.get("lastActivityAt")) or 0.0,
+                ),
+            )
+        stale_desk = set(cached) - seen_desk
+        if stale_desk:
+            conn.executemany("DELETE FROM desktop_cache WHERE path = ?", [(x,) for x in stale_desk])
+
+    # Build lookup maps from cached desktop_cache and history_prompts
+    desk_by_sid: dict[str, dict[str, Any]] = {}
+    for r in conn.execute("SELECT * FROM desktop_cache").fetchall():
+        ids = [r["cli_session_id"]] + (json.loads(r["prior_ids_json"] or "[]"))
+        for sid in filter(None, ids):
+            prev = desk_by_sid.get(sid)
+            if not prev or (r["last_activity_at"] or 0) > (prev["last_activity_at"] or 0):
+                desk_by_sid[sid] = dict(r)
+
+    hist_by_sid: dict[str, tuple[float, float, str, str]] = {}
+    for r in conn.execute(
+        """
+        SELECT session_id, MIN(ts) AS min_ts, MAX(ts) AS max_ts,
+               MAX(project) AS proj, MIN(id) AS first_id
+        FROM history_prompts
+        GROUP BY session_id
+        """
+    ).fetchall():
+        hist_by_sid[r["session_id"]] = (r["min_ts"] or 0.0, r["max_ts"] or 0.0, r["proj"] or "", str(r["first_id"]))
+
+    first_prompt_by_id = {
+        str(r["id"]): r["display"][:300]
+        for r in conn.execute(
+            "SELECT id, display FROM history_prompts WHERE id IN (SELECT MIN(id) FROM history_prompts GROUP BY session_id)"
+        ).fetchall()
+    }
+
+    # 3. Scan ONLY real (non-symlink) project dirs and session files
+    existing = {
+        r["session_id"]: dict(r)
+        for r in conn.execute("SELECT * FROM sessions WHERE source = 'claude'").fetchall()
+    }
+    live_sids: set[str] = set()
+
+    if projects_dir.is_dir():
+        for proj_dir in projects_dir.iterdir():
+            if proj_dir.is_symlink() or not proj_dir.is_dir():
+                continue
+            slug = proj_dir.name
+            for f in proj_dir.iterdir():
+                if f.is_symlink() or not f.is_file() or f.suffix != ".jsonl":
+                    continue
+                sid = f.stem
+                live_sids.add(sid)
+                try:
+                    st = f.stat()
+                except OSError:
+                    continue
+                prev = existing.get(sid)
+                desk = desk_by_sid.get(sid)
+                hist = hist_by_sid.get(sid)
+
+                title = (desk["title"] if desk and desk["title"] else "") or (prev["title"] if prev else "")
+                summary = (desk["summary"] if desk and desk["summary"] else "") or (prev["summary"] if prev else "")
+                project = (
+                    (desk["cwd"] if desk and desk["cwd"] else "")
+                    or (hist[2] if hist and hist[2] else "")
+                    or (prev["project"] if prev and prev["project"] else slug)
+                )
+                first_prompt = (
+                    first_prompt_by_id.get(hist[3], "") if hist else ""
+                ) or (prev["first_prompt"] if prev else "")
+                role = classify_claude_role(title, project, cfg, lead_rxs)
+
+                updated_at = max(st.st_mtime, hist[1] if hist else 0.0, (desk["last_activity_at"] or 0.0) if desk else 0.0)
+                created_at = hist[0] if hist and hist[0] else (prev["created_at"] if prev and prev["created_at"] else st.st_mtime)
+                parsed_off = prev["parsed_byte_offset"] if prev and prev["inode"] == st.st_ino and st.st_size >= prev["parsed_byte_offset"] else 0
+
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO sessions
+                    (source, session_id, path, inode, mtime_ns, size, parsed_byte_offset,
+                     project, title, summary, first_prompt, role, created_at, updated_at, transcript_exists)
+                    VALUES ('claude', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                    """,
+                    (
+                        sid,
+                        str(f),
+                        st.st_ino,
+                        st.st_mtime_ns,
+                        st.st_size,
+                        parsed_off,
+                        project,
+                        title,
+                        summary,
+                        first_prompt,
+                        role,
+                        created_at,
+                        updated_at,
+                    ),
+                )
+
+    # 4. Preserve history.jsonl-only sessions whose .jsonl transcript has expired (~30d retention)
+    for sid, (min_ts, max_ts, proj, fid) in hist_by_sid.items():
+        if sid in live_sids:
+            continue
+        desk = desk_by_sid.get(sid)
+        title = desk["title"] if desk and desk["title"] else ""
+        summary = desk["summary"] if desk and desk["summary"] else ""
+        project = (desk["cwd"] if desk and desk["cwd"] else "") or proj
+        role = classify_claude_role(title, project, cfg, lead_rxs)
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO sessions
+            (source, session_id, path, inode, mtime_ns, size, parsed_byte_offset,
+             project, title, summary, first_prompt, role, created_at, updated_at, transcript_exists)
+            VALUES ('claude', ?, NULL, 0, 0, 0, 0, ?, ?, ?, ?, ?, ?, ?, 0)
+            """,
+            (sid, project, title, summary, first_prompt_by_id.get(fid, ""), role, min_ts, max_ts),
+        )
+
+
+def _find_codex_state_db(codex_dir: Path = CODEX_DIR) -> Path | None:
+    if not codex_dir.is_dir():
+        return None
+    best: tuple[int, str, Path] | None = None
+    for p in codex_dir.glob("state_*.sqlite"):
+        if p.is_symlink() or not p.is_file():
+            continue
+        try:
+            st = p.stat()
+            wal = Path(str(p) + "-wal")
+            wal_mtime = wal.stat().st_mtime_ns if wal.is_file() else 0
+            mtime = max(st.st_mtime_ns, wal_mtime)
+        except OSError:
+            continue
+        cand = (mtime, p.name, p)
+        if best is None or cand > best:
+            best = cand
+    return best[2] if best is not None else None
+
+
+def sync_codex_metadata(
+    conn: sqlite3.Connection,
+    codex_dir: Path = CODEX_DIR,
+    state_db_path: Path | None = None,
+) -> None:
+    db_path = state_db_path or _find_codex_state_db(codex_dir)
+    if db_path is None or db_path.is_symlink() or not db_path.is_file():
+        return
+    st = db_path.stat()
+    wal = Path(str(db_path) + "-wal")
+    wal_mtime = wal.stat().st_mtime_ns if wal.is_file() else 0
+    combined_mtime = max(st.st_mtime_ns, wal_mtime)
+    combined_size = st.st_size + (wal.stat().st_size if wal.is_file() else 0)
+    row = conn.execute("SELECT mtime_ns, size FROM file_state WHERE key = 'codex_state'").fetchone()
+    if row and row["mtime_ns"] == combined_mtime and row["size"] == combined_size:
+        return
+
+    existing = {
+        r["session_id"]: dict(r)
+        for r in conn.execute("SELECT * FROM sessions WHERE source = 'codex'").fetchall()
+    }
+    try:
+        with contextlib.closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10.0)) as src:
+            src.row_factory = sqlite3.Row
+            rows = src.execute(
+                """
+                SELECT id, rollout_path, created_at, updated_at, source, originator,
+                       cwd, title, first_user_message, preview
+                FROM threads
+                """
+            ).fetchall()
+    except sqlite3.Error:
+        return
+
+    for r in rows:
+        sid = r["id"]
+        rp = r["rollout_path"] or ""
+        src_str = r["source"] or ""
+        role = "subagent" if "subagent" in src_str else "interactive"
+        p = Path(rp) if rp else None
+        exists = bool(p and not p.is_symlink() and p.is_file())
+        ino = mtime_ns = sz = 0
+        if exists and p is not None:
+            try:
+                pst = p.stat()
+                ino, mtime_ns, sz = pst.st_ino, pst.st_mtime_ns, pst.st_size
+            except OSError:
+                exists = False
+        prev = existing.get(sid)
+        parsed_off = prev["parsed_byte_offset"] if prev and prev["inode"] == ino and sz >= prev["parsed_byte_offset"] else 0
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO sessions
+            (source, session_id, path, inode, mtime_ns, size, parsed_byte_offset,
+             project, title, summary, first_prompt, role, created_at, updated_at, transcript_exists)
+            VALUES ('codex', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                sid,
+                rp if exists else None,
+                ino,
+                mtime_ns,
+                sz,
+                parsed_off,
+                r["cwd"] or "",
+                r["title"] or "",
+                (r["preview"] or "")[:300],
+                (r["first_user_message"] or "")[:300],
+                role,
+                _iso_to_ts(r["created_at"]) or 0.0,
+                _iso_to_ts(r["updated_at"]) or 0.0,
+                1 if exists else 0,
+            ),
+        )
+    conn.execute(
+        "INSERT OR REPLACE INTO file_state(key, mtime_ns, size) VALUES ('codex_state', ?, ?)",
+        (combined_mtime, combined_size),
+    )
+
+
+def _agy_summaries(roots: Sequence[Path] = AGY_ROOTS) -> dict[str, dict[str, str]]:
+    """Title, workspace and parent link per conversation merged across Antigravity summary DBs (read-only)."""
+    out: dict[str, dict[str, str]] = {}
+    for root in roots:
+        db_path = root / "conversation_summaries.db"
+        if db_path.is_symlink() or not db_path.is_file():
+            continue
+        try:
+            with contextlib.closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10.0)) as src:
+                rows = src.execute(
+                    "SELECT conversation_id, title, workspace_uris, parent_conversation_id, nesting_depth "
+                    "FROM conversation_summaries"
+                ).fetchall()
+        except sqlite3.Error:
+            continue
+        for cid, title, ws_json, parent, depth in rows:
+            workspace = ""
+            try:
+                uris = json.loads(ws_json or "[]")
+                if uris and isinstance(uris[0], str):
+                    workspace = unquote(uris[0].removeprefix("file://"))
+            except (ValueError, TypeError):
+                pass
+            prev = out.get(cid, {})
+            out[cid] = {
+                "title": (title or "") or prev.get("title", ""),
+                "workspace": workspace or prev.get("workspace", ""),
+                "subagent": ("1" if (parent or (depth or 0) > 0) else "") or prev.get("subagent", ""),
+            }
+    return out
+
+
+def _reset_agy_turns_if_parser_changed(conn: sqlite3.Connection) -> None:
+    # file_state stores the agy parser version in its mtime_ns column.
+    row = conn.execute("SELECT mtime_ns FROM file_state WHERE key = 'agy_parser_version'").fetchone()
+    if row and row["mtime_ns"] == AGY_PARSER_VERSION:
+        return
+    conn.execute("DELETE FROM turns WHERE source = 'agy'")
+    conn.execute("UPDATE sessions SET parsed_byte_offset = 0, first_prompt = '' WHERE source = 'agy'")
+    conn.execute(
+        "INSERT OR REPLACE INTO file_state(key, mtime_ns, size) VALUES ('agy_parser_version', ?, 0)",
+        (AGY_PARSER_VERSION,),
+    )
+
+
+def sync_agy_metadata(conn: sqlite3.Connection, roots: Sequence[Path] = AGY_ROOTS) -> None:
+    brain_dirs = [r / "brain" for r in roots if not (r / "brain").is_symlink() and (r / "brain").is_dir()]
+    if not brain_dirs:
+        return
+    _reset_agy_turns_if_parser_changed(conn)
+    summaries = _agy_summaries(roots)
+    existing = {
+        r["session_id"]: dict(r)
+        for r in conn.execute("SELECT * FROM sessions WHERE source = 'agy'").fetchall()
+    }
+    discovered: dict[str, tuple[Path, os.stat_result]] = {}
+    for brain_dir in brain_dirs:
+        for conv_dir in brain_dir.iterdir():
+            if not conv_dir.is_dir() or conv_dir.is_symlink():
+                continue
+            tfile = conv_dir / ".system_generated" / "logs" / "transcript.jsonl"
+            if tfile.is_symlink() or not tfile.is_file():
+                continue
+            sid = conv_dir.name
+            try:
+                st = tfile.stat()
+            except OSError:
+                continue
+            cur = discovered.get(sid)
+            if cur is None or st.st_mtime_ns > cur[1].st_mtime_ns:
+                discovered[sid] = (tfile, st)
+
+    for sid, (tfile, st) in discovered.items():
+        prev = existing.get(sid)
+        parsed_off = prev["parsed_byte_offset"] if prev and prev["inode"] == st.st_ino and st.st_size >= prev["parsed_byte_offset"] else 0
+        summ = summaries.get(sid, {})
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO sessions
+            (source, session_id, path, inode, mtime_ns, size, parsed_byte_offset,
+             project, title, summary, first_prompt, role, created_at, updated_at, transcript_exists)
+            VALUES ('agy', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+            """,
+            (
+                sid,
+                str(tfile),
+                st.st_ino,
+                st.st_mtime_ns,
+                st.st_size,
+                parsed_off,
+                summ.get("workspace") or "antigravity",
+                summ.get("title") or (prev["title"] if prev else ""),
+                prev["summary"] if prev else "",
+                prev["first_prompt"] if prev else "",
+                "subagent" if summ.get("subagent") else "interactive",
+                prev["created_at"] if prev and prev["created_at"] else st.st_mtime,
+                st.st_mtime,
+            ),
+        )
+
+
+def refresh_metadata(conn: sqlite3.Connection, sources: list[str]) -> None:
+    with RefreshLock():
+        if "claude" in sources:
+            sync_claude_metadata(conn)
+        if "codex" in sources:
+            sync_codex_metadata(conn)
+        if "agy" in sources:
+            sync_agy_metadata(conn)
+        conn.commit()
+
+
+def allowed_roles(include_leads: bool, include_subagents: bool) -> list[str]:
+    roles = ["interactive"]
+    if include_leads:
+        roles.extend(["lead", "bot"])
+    if include_subagents:
+        roles.append("subagent")
+    return roles
+
+
+def _build_session_where(
+    sources: list[str],
+    roles: list[str] | None = None,
+    since_ts: float | None = None,
+    project: str | None = None,
+    alias: str = "",
+    extra: Sequence[str] = (),
+) -> tuple[str, list[Any]]:
+    prefix = f"{alias}." if alias else ""
+    clauses = list(extra)
+    clauses.append(f"{prefix}source IN ({','.join('?' for _ in sources)})")
+    params: list[Any] = list(sources)
+    if roles is not None:
+        clauses.append(f"{prefix}role IN ({','.join('?' for _ in roles)})")
+        params.extend(roles)
+    if since_ts is not None:
+        clauses.append(f"{prefix}updated_at >= ?")
+        params.append(since_ts)
+    if project:
+        clauses.append(f"LOWER({prefix}project) LIKE ?")
+        params.append(f"%{project.lower()}%")
+    return " AND ".join(clauses), params
+
+
+def _index_sessions(
+    conn: sqlite3.Connection,
+    pending: Sequence[sqlite3.Row],
+    cfg: dict[str, Any] | None = None,
+) -> int:
+    """Parse pending byte slices for sessions and persist turns + discovered metadata."""
+    if not pending:
+        return 0
+    if cfg is None:
+        cfg = load_config()
+    lead_rxs = _compile_lead_patterns(cfg.get("lead_title_patterns") or ())
+
+    jobs_by_src: dict[str, list[tuple[sqlite3.Row, int, int]]] = {"claude": [], "codex": [], "agy": []}
+    for r in pending:
+        off = r["parsed_byte_offset"]
+        if off == 0:
+            conn.execute("DELETE FROM turns WHERE source = ? AND session_id = ?", (r["source"], r["session_id"]))
+            next_seq = 0
+        else:
+            mx = conn.execute(
+                "SELECT COALESCE(MAX(seq), -1) FROM turns WHERE source = ? AND session_id = ?",
+                (r["source"], r["session_id"]),
+            ).fetchone()[0]
+            next_seq = mx + 1
+        jobs_by_src[r["source"]].append((r, off, next_seq))
+
+    parsers = {"claude": parse_claude_slice, "codex": parse_codex_slice, "agy": parse_agy_slice}
+    total_parsed = 0
+    for src_name, job_list in jobs_by_src.items():
+        if not job_list:
+            continue
+        fn = parsers[src_name]
+        work_args = [(r["path"], off, seq) for r, off, seq in job_list]
+        if len(work_args) >= 8:
+            with concurrent.futures.ProcessPoolExecutor() as pool:
+                results = list(pool.map(fn, work_args))
+        else:
+            results = [fn(a) for a in work_args]
+
+        for (r, _off, _seq), res in zip(job_list, results):
+            src = r["source"]
+            sid = r["session_id"]
+            turns = res["turns"]
+            meta = res["meta"]
+            if turns:
+                conn.executemany(
+                    "INSERT INTO turns(source, session_id, seq, ts, speaker, text) VALUES (?, ?, ?, ?, ?, ?)",
+                    [(src, sid, seq, ts, spk, txt) for seq, ts, spk, txt in turns],
+                )
+            updates = ["parsed_byte_offset = ?"]
+            up_params: list[Any] = [meta["new_offset"]]
+            if meta.get("title"):
+                updates.append("title = CASE WHEN title = '' THEN ? ELSE title END")
+                up_params.append(meta["title"])
+            if meta.get("cwd"):
+                updates.append("project = CASE WHEN project = '' OR project LIKE '-%' THEN ? ELSE project END")
+                up_params.append(meta["cwd"])
+            if meta.get("first_prompt"):
+                updates.append("first_prompt = CASE WHEN first_prompt = '' THEN ? ELSE first_prompt END")
+                up_params.append(meta["first_prompt"])
+            if src == "claude":
+                eff_title = r["title"] or meta.get("title") or ""
+                eff_proj = meta.get("cwd") if (not r["project"] or r["project"].startswith("-")) and meta.get("cwd") else r["project"]
+                eff_role = classify_claude_role(eff_title, eff_proj, cfg, lead_rxs)
+                if eff_role != r["role"]:
+                    updates.append("role = ?")
+                    up_params.append(eff_role)
+            up_params.extend([src, sid])
+            conn.execute(
+                f"UPDATE sessions SET {', '.join(updates)} WHERE source = ? AND session_id = ?",
+                up_params,
+            )
+            total_parsed += 1
+    return total_parsed
+
+
+def refresh_turns(
+    conn: sqlite3.Connection,
+    sources: list[str],
+    include_leads: bool,
+    include_subagents: bool,
+    since_ts: float | None,
+    project: str | None,
+) -> tuple[int, float]:
+    """Lazily parse and index only human+assistant turns for matching sessions that changed."""
+    t0 = time.time()
+    roles = allowed_roles(include_leads, include_subagents)
+    where_sql, params = _build_session_where(
+        sources,
+        roles=roles,
+        since_ts=since_ts,
+        project=project,
+        extra=("transcript_exists = 1", "path IS NOT NULL", "size > parsed_byte_offset"),
+    )
+    with RefreshLock():
+        pending = conn.execute(
+            f"SELECT source, session_id, path, parsed_byte_offset, size, title, project, role FROM sessions WHERE {where_sql}",
+            params,
+        ).fetchall()
+        if not pending:
+            return (0, 0.0)
+        total_parsed = _index_sessions(conn, pending)
+        conn.commit()
+    return (total_parsed, time.time() - t0)
+
+
+_FTS_BINARY_OPS = frozenset({"AND", "OR"})
+_FTS_RESERVED = frozenset({"AND", "OR", "NOT", "NEAR"})
+
+
+def sanitize_fts_query(query: str) -> str:
+    """Make user/agent queries safe for SQLite FTS5 unicode61 (prevents operator/hyphen errors)."""
+    tokens = re.findall(r'"[^"]+"|\S+', query.strip())
+    if not tokens:
+        return '""'
+    safe: list[str] = []
+    n = len(tokens)
+    for i, tok in enumerate(tokens):
+        if (
+            tok.upper() in _FTS_BINARY_OPS
+            and 0 < i < n - 1
+            and tokens[i - 1].upper() not in _FTS_RESERVED
+            and tokens[i + 1].upper() not in _FTS_RESERVED
+        ):
+            safe.append(tok.upper())
+            continue
+        if tok.startswith('"') and tok.endswith('"') and len(tok) >= 2:
+            safe.append(tok)
+            continue
+        if tok.upper() in _FTS_RESERVED or re.search(r"[^A-Za-z0-9_]", tok):
+            escaped = tok.replace('"', '""')
+            safe.append(f'"{escaped}"')
+        else:
+            safe.append(tok)
+    return " ".join(safe)
+
+
+def resolve_sources(src: str) -> list[str]:
+    if src == "all":
+        return ["claude", "codex", "agy"]
+    return [src]
+
+
+def get_config_path() -> Path:
+    env_p = os.environ.get("CHATLOG_CONFIG")
+    return Path(env_p).expanduser() if env_p else DEFAULT_CONFIG_PATH
+
+
+def load_config(config_path: Path | None = None) -> dict[str, Any]:
+    path = config_path or get_config_path()
+    cfg: dict[str, Any] = {
+        "embeddings": {
+            "enabled": False,
+            "model": DEFAULT_EMBED_MODEL,
+            "idle_timeout_seconds": DEFAULT_EMBED_IDLE_TIMEOUT,
+        },
+        "bot_path_patterns": list(DEFAULT_BOT_PATH_PATTERNS),
+        "lead_title_patterns": [],
+    }
+    if path.is_file():
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                print(
+                    f"chatlog: warning: config at {shorten_home(str(path))} is not a JSON object; using defaults",
+                    file=sys.stderr,
+                )
+            else:
+                emb = raw.get("embeddings")
+                if isinstance(emb, dict):
+                    if isinstance(emb.get("enabled"), bool):
+                        cfg["embeddings"]["enabled"] = emb["enabled"]
+                    if isinstance(emb.get("model"), str) and emb["model"].strip():
+                        cfg["embeddings"]["model"] = emb["model"].strip()
+                    if (
+                        not isinstance(emb.get("idle_timeout_seconds"), bool)
+                        and isinstance(emb.get("idle_timeout_seconds"), (int, float))
+                        and emb["idle_timeout_seconds"] >= 5
+                    ):
+                        cfg["embeddings"]["idle_timeout_seconds"] = int(emb["idle_timeout_seconds"])
+                if isinstance(raw.get("bot_path_patterns"), list):
+                    cfg["bot_path_patterns"] = [
+                        x for x in raw["bot_path_patterns"] if isinstance(x, str) and x.strip()
+                    ]
+                if isinstance(raw.get("lead_title_patterns"), list):
+                    cfg["lead_title_patterns"] = [
+                        x for x in raw["lead_title_patterns"] if isinstance(x, str) and x.strip()
+                    ]
+        except (OSError, ValueError) as e:
+            print(f"chatlog: warning: ignoring unreadable/malformed config at {shorten_home(str(path))}: {e}", file=sys.stderr)
+    env_override = os.environ.get("CHATLOG_EMBEDDINGS")
+    if env_override is not None:
+        val = env_override.strip().lower()
+        if val in ("1", "true", "on", "yes"):
+            cfg["embeddings"]["enabled"] = True
+        elif val in ("0", "false", "off", "no"):
+            cfg["embeddings"]["enabled"] = False
+    return cfg
+
+
+def save_config(cfg: dict[str, Any], config_path: Path | None = None) -> None:
+    path = config_path or get_config_path()
+    _ensure_private_dir(path.parent)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(path.parent),
+            prefix=path.name + ".",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = tf.name
+            os.chmod(tmp_path, 0o600)
+            tf.write(json.dumps(cfg, indent=2) + "\n")
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
+def _send_daemon_once(
+    payload: dict[str, Any],
+    sock_path: Path = DEFAULT_EMBED_SOCK_PATH,
+    timeout: float = 300.0,
+) -> dict[str, Any]:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(timeout)
+        s.connect(str(sock_path))
+        s.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+        chunks: list[bytes] = []
+        while True:
+            b = s.recv(65536)
+            if not b:
+                break
+            chunks.append(b)
+            if b.endswith(b"\n"):
+                break
+        if not chunks:
+            raise RuntimeError("Empty reply from embedding daemon")
+        return json.loads(b"".join(chunks).decode("utf-8"))
+
+
+def _ping_daemon(sock_path: Path = DEFAULT_EMBED_SOCK_PATH) -> dict[str, Any] | None:
+    if not sock_path.exists():
+        return None
+    try:
+        res = _send_daemon_once({"op": "ping"}, sock_path=sock_path, timeout=2.0)
+        return res if res.get("ok") else None
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _stop_daemon(sock_path: Path = DEFAULT_EMBED_SOCK_PATH) -> bool:
+    if not sock_path.exists():
+        return False
+    try:
+        _send_daemon_once({"op": "shutdown"}, sock_path=sock_path, timeout=3.0)
+    except (OSError, RuntimeError, ValueError):
+        try:
+            sock_path.unlink()
+        except OSError:
+            pass
+        return False
+    deadline = time.time() + 3.0
+    while time.time() < deadline and sock_path.exists():
+        time.sleep(0.05)
+    return True
+
+
+def _ensure_embed_venv(venv_python: Path = DEFAULT_EMBED_VENV_PYTHON) -> Path:
+    if venv_python.is_file():
+        return venv_python
+    if not shutil.which("uv"):
+        raise RuntimeError(
+            "Missing 'uv' on PATH to create the local embedding venv. "
+            "Install uv (https://docs.astral.sh/uv/) or disable embeddings: chatlog config embeddings off"
+        )
+    venv_dir = venv_python.parent.parent
+    _ensure_private_dir(venv_dir.parent)
+    print(f"(One-time setup: creating local embedding venv at {shorten_home(str(venv_dir))}...)", file=sys.stderr)
+    subprocess.run(["uv", "venv", "--python", "3.12", str(venv_dir)], check=True, stdout=sys.stderr)
+    subprocess.run(
+        ["uv", "pip", "install", "--python", str(venv_python), "fastembed", "numpy"],
+        check=True,
+        stdout=sys.stderr,
+    )
+    return venv_python
+
+
+def _tail_log(log_path: Path, max_lines: int = 20) -> str:
+    try:
+        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        return "\n".join(lines[-max_lines:])
+    except OSError:
+        return ""
+
+
+def _start_daemon(
+    cfg: dict[str, Any],
+    sock_path: Path = DEFAULT_EMBED_SOCK_PATH,
+    pid_path: Path = DEFAULT_EMBED_PID_PATH,
+    db_path: Path = DEFAULT_DB_PATH,
+    embed_db_path: Path = DEFAULT_EMBED_DB_PATH,
+    lock_path: Path = DEFAULT_EMBED_LOCK_PATH,
+    log_path: Path = DEFAULT_EMBED_LOG_PATH,
+    venv_python: Path = DEFAULT_EMBED_VENV_PYTHON,
+    startup_timeout: float = 60.0,
+) -> dict[str, Any]:
+    start_lock_path = sock_path.parent / "daemon-start.lock"
+    emb_cfg = cfg["embeddings"]
+    want_model = str(emb_cfg["model"])
+    want_idle = int(emb_cfg["idle_timeout_seconds"])
+
+    with RefreshLock(start_lock_path):
+        info = _ping_daemon(sock_path)
+        if info is not None:
+            if info.get("model") == want_model and info.get("idle_timeout") == want_idle:
+                return info
+            _stop_daemon(sock_path)
+
+        if not EMBED_DAEMON_SCRIPT.is_file():
+            raise RuntimeError(
+                f"Missing embedding daemon script at {shorten_home(str(EMBED_DAEMON_SCRIPT))}. "
+                "Ensure embed_daemon.py is installed beside chatlog."
+            )
+        py = _ensure_embed_venv(venv_python)
+        _ensure_private_dir(log_path.parent)
+        cmd = [
+            str(py),
+            str(EMBED_DAEMON_SCRIPT),
+            "serve",
+            "--socket",
+            str(sock_path),
+            "--pid-file",
+            str(pid_path),
+            "--db",
+            str(db_path),
+            "--embed-db",
+            str(embed_db_path),
+            "--lock",
+            str(lock_path),
+            "--model",
+            want_model,
+            "--idle-timeout",
+            str(want_idle),
+        ]
+        with open(log_path, "ab") as log_fh:
+            _chmod_0600(log_path)
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=log_fh,
+                stderr=log_fh,
+                start_new_session=True,
+                close_fds=True,
+            )
+
+        deadline = time.time() + startup_timeout
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                tail = _tail_log(log_path)
+                msg = f"Embedding daemon exited early (code {proc.returncode})."
+                if tail:
+                    msg += f" Last log lines ({shorten_home(str(log_path))}):\n{tail}"
+                raise RuntimeError(msg)
+            info = _ping_daemon(sock_path)
+            if info is not None:
+                return info
+            time.sleep(0.05)
+
+        if proc.poll() is None:
+            proc.terminate()
+        tail = _tail_log(log_path)
+        msg = f"Embedding daemon did not become ready within {startup_timeout:.0f}s. Check {shorten_home(str(log_path))}"
+        if tail:
+            msg += f"\n{tail}"
+        raise RuntimeError(msg)
+
+
+def daemon_call(
+    payload: dict[str, Any],
+    cfg: dict[str, Any],
+    timeout: float = 300.0,
+    sock_path: Path = DEFAULT_EMBED_SOCK_PATH,
+) -> tuple[dict[str, Any], bool]:
+    """Send a request to the warm embedding daemon, starting it on demand if needed.
+
+    Returns (response_dict, was_cold_start).
+    """
+    was_cold = False
+    info = _ping_daemon(sock_path)
+    want_model = cfg["embeddings"]["model"]
+    want_idle = int(cfg["embeddings"]["idle_timeout_seconds"])
+    if info is not None and (info.get("model") != want_model or info.get("idle_timeout") != want_idle):
+        _stop_daemon(sock_path)
+        info = None
+    if info is None:
+        was_cold = True
+        _start_daemon(cfg, sock_path=sock_path)
+    res = _send_daemon_once(payload, sock_path=sock_path, timeout=timeout)
+    if not res.get("ok"):
+        raise RuntimeError(res.get("error") or "embedding daemon error")
+    return res, was_cold
+
+
+def fuse_hybrid_results(
+    vec_hits: list[dict[str, Any]],
+    fts_hits: list[dict[str, Any]],
+    limit: int = 15,
+    max_per_session: int = 2,
+    rrf_k: int = 60,
+    w_vec: float = 1.0,
+    w_fts: float = 0.8,
+) -> list[dict[str, Any]]:
+    """Fuse vector exchange hits and FTS5 turn hits via Reciprocal Rank Fusion."""
+    merged: dict[tuple[str, str, int, int], dict[str, Any]] = {}
+
+    seen_vec: set[tuple[str, str, int, int]] = set()
+    for rank, h in enumerate(vec_hits, start=1):
+        key = (h["source"], h["session_id"], int(h["seq_start"]), int(h["seq_end"]))
+        if key in seen_vec:
+            continue
+        seen_vec.add(key)
+        entry = dict(h)
+        entry["rrf"] = w_vec / (rrf_k + rank)
+        entry["vec_score"] = h.get("score")
+        entry["fts_rank"] = None
+        entry["matched_by"] = "vector"
+        merged[key] = entry
+
+    for rank, h in enumerate(fts_hits, start=1):
+        seq = int(h["seq"])
+        # Match an existing vector chunk if this FTS turn falls inside its exchange range
+        matched_key = None
+        for k in merged:
+            if k[0] == h["source"] and k[1] == h["session_id"] and k[2] <= seq <= k[3]:
+                matched_key = k
+                break
+        if matched_key is not None:
+            entry = merged[matched_key]
+            entry["rrf"] += w_fts / (rrf_k + rank)
+            entry["fts_rank"] = rank
+            entry["matched_by"] = "hybrid"
+            if h.get("snippet") and not entry.get("fts_snippet"):
+                entry["fts_snippet"] = h["snippet"]
+        else:
+            key = (h["source"], h["session_id"], seq, seq)
+            entry = merged.get(key)
+            if entry is None:
+                entry = {
+                    "source": h["source"],
+                    "session_id": h["session_id"],
+                    "project": h.get("project", ""),
+                    "title": h.get("title", ""),
+                    "seq_start": seq,
+                    "seq_end": seq,
+                    "ts": h.get("ts") or 0.0,
+                    "user_preview": h.get("snippet", "") if h.get("speaker") == "user" else "",
+                    "asst_preview": h.get("snippet", "") if h.get("speaker") != "user" else "",
+                    "score": None,
+                    "vec_score": None,
+                    "fts_rank": rank,
+                    "matched_by": "keyword",
+                    "rrf": 0.0,
+                }
+                merged[key] = entry
+            entry["rrf"] += w_fts / (rrf_k + rank)
+
+    ranked = sorted(merged.values(), key=lambda x: (-x["rrf"], -(x.get("ts") or 0.0)))
+    out: list[dict[str, Any]] = []
+    per_sess: dict[tuple[str, str], int] = {}
+    for item in ranked:
+        skey = (item["source"], item["session_id"])
+        if per_sess.get(skey, 0) >= max_per_session:
+            continue
+        per_sess[skey] = per_sess.get(skey, 0) + 1
+        item["rrf"] = round(item["rrf"], 5)
+        out.append(item)
+        if limit and len(out) >= limit:
+            break
+    return out
+
+
+def _embed_db_chunk_count(embed_db_path: Path = DEFAULT_EMBED_DB_PATH) -> int:
+    if not embed_db_path.is_file():
+        return 0
+    try:
+        with contextlib.closing(sqlite3.connect(f"file:{embed_db_path}?mode=ro", uri=True, timeout=2.0)) as c:
+            row = c.execute("SELECT COUNT(*) FROM chunks").fetchone()
+            return int(row[0]) if row else 0
+    except sqlite3.Error:
+        return 0
+
+
+def cmd_stats(args: argparse.Namespace) -> int:
+    sources = resolve_sources(args.source)
+    since_ts = parse_since(args.since)
+    with contextlib.closing(open_db()) as conn:
+        refresh_metadata(conn, sources)
+
+        roles = allowed_roles(args.include_leads, args.include_subagents)
+        where_sql, params = _build_session_where(sources, roles=None, since_ts=since_ts, project=args.project)
+        rows = conn.execute(
+            f"""
+            SELECT source, role,
+                   COUNT(*) AS cnt,
+                   SUM(transcript_exists) AS with_file,
+                   SUM(size) AS total_bytes,
+                   SUM(CASE WHEN transcript_exists = 1 AND parsed_byte_offset >= size AND size > 0 THEN 1 ELSE 0 END) AS indexed_cnt
+            FROM sessions
+            WHERE {where_sql}
+            GROUP BY source, role
+            ORDER BY source, role
+            """,
+            params,
+        ).fetchall()
+
+    if args.as_json:
+        print(json.dumps([dict(r) for r in rows], indent=2))
+        return 0
+
+    print(f"{'SOURCE':8s} {'ROLE':12s} {'SESSIONS':>8s} {'WITH_FILE':>9s} {'RAW_SIZE':>10s} {'INDEXED':>8s}  {'DEFAULT'}")
+    tot_s = tot_b = 0
+    for r in rows:
+        in_def = "yes" if r["role"] in roles else "hidden"
+        if r["role"] in roles:
+            tot_s += r["cnt"]
+            tot_b += r["total_bytes"] or 0
+        print(
+            f"{r['source']:8s} {r['role']:12s} {r['cnt']:8d} {r['with_file']:9d} "
+            f"{human_bytes(r['total_bytes'] or 0):>10s} {r['indexed_cnt']:8d}  {in_def}"
+        )
+    print(
+        f"\nActive scope: {tot_s} sessions ({human_bytes(tot_b)} raw). "
+        "Next: chatlog search <query> (conceptual/hybrid), chatlog find <query> (metadata), or chatlog grep <query> (exact/FTS5).",
+        file=sys.stderr,
+    )
+    cfg = load_config()
+    emb = cfg["embeddings"]
+    if emb["enabled"]:
+        ping = _ping_daemon()
+        if ping:
+            rem_m = ping["idle_remaining_s"] / 60.0
+            print(
+                f"Embeddings: on ({emb['model']}, {ping['total_chunks']} chunks, daemon warm, {rem_m:.1f}m idle left).",
+                file=sys.stderr,
+            )
+        else:
+            cnt = _embed_db_chunk_count()
+            print(
+                f"Embeddings: on ({emb['model']}, {cnt} chunks cached, daemon idle/stopped).",
+                file=sys.stderr,
+            )
+    else:
+        print("Embeddings: off (enable with: chatlog config embeddings on).", file=sys.stderr)
+    return 0
+
+
+def cmd_find(args: argparse.Namespace) -> int:
+    sources = resolve_sources(args.source)
+    since_ts = parse_since(args.since)
+    with contextlib.closing(open_db()) as conn:
+        refresh_metadata(conn, sources)
+
+        roles = allowed_roles(args.include_leads, args.include_subagents)
+        where_sql, params = _build_session_where(sources, roles=roles, since_ts=since_ts, project=args.project, alias="s")
+        if args.query:
+            q = f"%{args.query.lower()}%"
+            where_sql += """ AND (
+                LOWER(s.title) LIKE ? OR LOWER(s.summary) LIKE ? OR LOWER(s.first_prompt) LIKE ?
+                OR LOWER(s.project) LIKE ? OR LOWER(s.session_id) LIKE ?
+                OR (s.source = 'claude' AND EXISTS (
+                    SELECT 1 FROM history_prompts hp
+                    WHERE hp.session_id = s.session_id AND LOWER(hp.display) LIKE ?
+                ))
+            )"""
+            params.extend([q, q, q, q, q, q])
+
+        rows = conn.execute(
+            f"""
+            SELECT s.source, s.session_id, s.role, s.project, s.title, s.summary, s.first_prompt,
+                   s.updated_at, s.size, s.transcript_exists
+            FROM sessions s
+            WHERE {where_sql}
+            ORDER BY s.updated_at DESC
+            """,
+            params,
+        ).fetchall()
+
+    total = len(rows)
+    shown = rows if args.limit == 0 else rows[: args.limit]
+
+    if args.as_json:
+        print(json.dumps({"total": total, "shown": len(shown), "sessions": [dict(r) for r in shown]}, indent=2))
+        return 0
+
+    for r in shown:
+        label = r["title"] or r["first_prompt"] or "(untitled)"
+        label = " ".join(label.split())[:100]
+        exp = " [transcript expired]" if not r["transcript_exists"] else ""
+        proj = shorten_home(r["project"])
+        print(f"{r['source']:6s} {fmt_ago(r['updated_at']):>4s}  {r['session_id'][:8]}  {label}{exp}")
+        if proj or r["summary"]:
+            sub = f"  ({proj})" if proj else ""
+            if r["summary"]:
+                sub += " | " + " ".join(r["summary"].split())[:100]
+            print(f"{'':18s}{sub.strip()}")
+
+    omitted = total - len(shown)
+    extra = f" ({omitted} omitted; use --limit or --since)" if omitted > 0 else ""
+    print(
+        f"{total} sessions matched{extra}. Next: chatlog show <id_prefix> or chatlog grep <query>.",
+        file=sys.stderr,
+    )
+    return 0
+
+
+def cmd_grep(args: argparse.Namespace) -> int:
+    sources = resolve_sources(args.source)
+    try:
+        since_ts = parse_since(args.since)
+    except ValueError as e:
+        print(f"chatlog grep: {e}", file=sys.stderr)
+        return 2
+    roles = allowed_roles(args.include_leads, args.include_subagents)
+
+    if args.include_tools and not shutil.which("rg"):
+        print(
+            "chatlog grep --include-tools: 'rg' (ripgrep) not found on PATH. Install ripgrep or omit --include-tools.",
+            file=sys.stderr,
+        )
+        return 1
+
+    rx = None
+    if not args.include_tools and (args.regex or args.literal):
+        try:
+            rx = re.compile(re.escape(args.query) if args.literal else args.query, re.IGNORECASE)
+        except re.error as e:
+            print(f"chatlog grep: invalid regex '{args.query}': {e}", file=sys.stderr)
+            return 2
+
+    with contextlib.closing(open_db()) as conn:
+        refresh_metadata(conn, sources)
+
+        if args.include_tools:
+            where_sql, params = _build_session_where(
+                sources,
+                roles=roles,
+                since_ts=since_ts,
+                project=args.project,
+                extra=("transcript_exists = 1", "path IS NOT NULL"),
+            )
+            paths = [
+                r["path"]
+                for r in conn.execute(
+                    f"SELECT path FROM sessions WHERE {where_sql} ORDER BY updated_at DESC",
+                    params,
+                ).fetchall()
+            ]
+            if not paths:
+                print("0 matching session files.", file=sys.stderr)
+                return 0
+            # Batch rg invocations to stay below ARG_MAX
+            hits: list[str] = []
+            for i in range(0, len(paths), 200):
+                cmd = ["rg", "--color", "never", "-H", "-i", "--max-count", str(args.max_per_session), "--max-columns", "240", "--max-columns-preview"]
+                if args.literal:
+                    cmd.append("-F")
+                cmd += ["--", args.query] + paths[i : i + 200]
+                proc = subprocess.run(cmd, capture_output=True, text=True)
+                if proc.returncode == 2:
+                    print(f"chatlog grep: {proc.stderr.strip() or 'ripgrep failed'}", file=sys.stderr)
+                    return 2
+                for line in proc.stdout.splitlines():
+                    if line:
+                        hits.append(shorten_home(line))
+                        if args.limit and len(hits) >= args.limit:
+                            break
+                if args.limit and len(hits) >= args.limit:
+                    break
+            for h in hits:
+                print(h)
+            print(f"Raw --include-tools search returned {len(hits)} lines across {len(paths)} files.", file=sys.stderr)
+            return 0
+
+        parsed_cnt, parsed_sec = refresh_turns(conn, sources, args.include_leads, args.include_subagents, since_ts, args.project)
+        if parsed_cnt > 0 and not args.as_json:
+            print(f"(Indexed {parsed_cnt} updated transcripts in {parsed_sec:.1f}s)", file=sys.stderr)
+
+        matches: list[dict[str, Any]] = []
+        if rx is not None:
+            where_sql, params = _build_session_where(sources, roles=roles, since_ts=since_ts, project=args.project, alias="s")
+            sql = f"""
+                SELECT t.source, t.session_id, t.seq, t.ts, t.speaker, t.text, s.title, s.project, s.updated_at
+                FROM turns t
+                JOIN sessions s ON s.source = t.source AND s.session_id = t.session_id
+                WHERE {where_sql}
+                ORDER BY s.updated_at DESC, t.seq DESC
+            """
+            per_sess: dict[tuple[str, str], int] = {}
+            for r in conn.execute(sql, params):
+                m = rx.search(r["text"])
+                if not m:
+                    continue
+                key = (r["source"], r["session_id"])
+                if per_sess.get(key, 0) >= args.max_per_session:
+                    continue
+                per_sess[key] = per_sess.get(key, 0) + 1
+                start = max(0, m.start() - 80)
+                end = min(len(r["text"]), m.end() + 140)
+                snippet = " ".join(r["text"][start:end].split())
+                matches.append(
+                    {
+                        "source": r["source"],
+                        "session_id": r["session_id"],
+                        "seq": r["seq"],
+                        "speaker": r["speaker"],
+                        "ts": r["ts"] or r["updated_at"],
+                        "title": r["title"] or "",
+                        "project": shorten_home(r["project"]),
+                        "snippet": snippet,
+                    }
+                )
+                if args.limit and len(matches) >= args.limit:
+                    break
+        else:
+            fetch_lim = max(200, args.limit * 5) if args.limit else 2000
+            try:
+                matches = _fts_search_turns(
+                    conn,
+                    args.query,
+                    sources=sources,
+                    roles=roles,
+                    since_ts=since_ts,
+                    project=args.project,
+                    fetch_lim=fetch_lim,
+                    order_by="s.updated_at DESC, bm25(turns_fts)",
+                    max_per_session=args.max_per_session,
+                    limit=args.limit,
+                    raise_on_error=True,
+                )
+            except sqlite3.Error as e:
+                print(f"chatlog grep: invalid FTS5 query '{args.query}': {e}", file=sys.stderr)
+                return 2
+
+    if args.as_json:
+        print(json.dumps({"query": args.query, "count": len(matches), "matches": matches}, indent=2))
+        return 0
+
+    for m in matches:
+        seq_lbl = f"#{m['seq']}"
+        head = f"{m['source']:6s} {fmt_ago(m['ts']):>4s}  {m['session_id'][:8]}  {seq_lbl:<5s} [{m['speaker']}]"
+        if m["title"]:
+            head += f"  {m['title'][:60]}"
+        if m["project"]:
+            head += f"  ({m['project']})"
+        print(head)
+        print(f"    {m['snippet']}")
+
+    print(
+        f"{len(matches)} matches shown (prose turns only; use --literal/--regex for exact symbols or --include-tools for raw JSONL). "
+        "Next: chatlog show <id_prefix> --seq <N>.",
+        file=sys.stderr,
+    )
+    return 0
+
+
+def cmd_show(args: argparse.Namespace) -> int:
+    sources = resolve_sources(args.source)
+    with contextlib.closing(open_db()) as conn:
+        refresh_metadata(conn, sources)
+
+        q = args.query.lower()
+        rows = conn.execute(
+            f"""
+            SELECT * FROM sessions
+            WHERE source IN ({','.join('?' for _ in sources)})
+              AND (LOWER(session_id) LIKE ? OR LOWER(title) LIKE ?)
+            ORDER BY (CASE WHEN LOWER(session_id) LIKE ? THEN 0 ELSE 1 END), updated_at DESC
+            LIMIT 10
+            """,
+            sources + [f"{q}%", f"%{q}%", f"{q}%"],
+        ).fetchall()
+        if not rows:
+            print(f"chatlog show: no session matching '{args.query}'. Try: chatlog find '{args.query}'", file=sys.stderr)
+            return 1
+
+        sess = rows[0]
+        if len(rows) > 1 and not args.as_json:
+            print(f"Matched {len(rows)} sessions; showing newest ({sess['source']} {sess['session_id'][:8]}).", file=sys.stderr)
+
+        with RefreshLock():
+            fresh = conn.execute(
+                "SELECT * FROM sessions WHERE source = ? AND session_id = ?",
+                (sess["source"], sess["session_id"]),
+            ).fetchone()
+            if fresh is not None:
+                sess = fresh
+            if sess["transcript_exists"] and sess["path"] and sess["size"] > sess["parsed_byte_offset"]:
+                _index_sessions(conn, [sess])
+                conn.commit()
+                fresh = conn.execute(
+                    "SELECT * FROM sessions WHERE source = ? AND session_id = ?",
+                    (sess["source"], sess["session_id"]),
+                ).fetchone()
+                if fresh is not None:
+                    sess = fresh
+
+        turns = conn.execute(
+            "SELECT seq, ts, speaker, text FROM turns WHERE source = ? AND session_id = ? ORDER BY seq ASC",
+            (sess["source"], sess["session_id"]),
+        ).fetchall()
+
+        selected = list(turns)
+        if getattr(args, "seq", None) is not None:
+            target_seq = int(args.seq)
+            idx = next((i for i, t in enumerate(selected) if t["seq"] >= target_seq), None)
+            if idx is not None:
+                half = max(1, args.turns // 2)
+                selected = selected[max(0, idx - half) : idx + half + 1]
+            else:
+                selected = selected[-args.turns :]
+        elif args.around:
+            needle = args.around.lower()
+            idx = next((i for i, t in enumerate(selected) if needle in t["text"].lower()), None)
+            if idx is not None:
+                half = max(1, args.turns // 2)
+                selected = selected[max(0, idx - half) : idx + half + 1]
+            else:
+                selected = selected[-args.turns :]
+        else:
+            selected = selected[-args.turns :]
+
+        if args.as_json:
+            print(
+                json.dumps(
+                    {
+                        "session": dict(sess),
+                        "total_turns": len(turns),
+                        "turns": [dict(t) for t in selected],
+                    },
+                    indent=2,
+                )
+            )
+            return 0
+
+        print(f"[{sess['source']}] {sess['session_id']}  ({sess['role']})")
+        if sess["title"]:
+            print(f"title:   {sess['title']}")
+        if sess["project"]:
+            print(f"project: {shorten_home(sess['project'])}")
+        print(f"updated: {fmt_ts(sess['updated_at'])} ({fmt_ago(sess['updated_at'])} ago) | total prose turns: {len(turns)}")
+        if sess["path"]:
+            print(f"file:    {shorten_home(sess['path'])}")
+        else:
+            print("file:    [transcript expired; showing prompts from history.jsonl]")
+            prompts = conn.execute(
+                "SELECT ts, display FROM history_prompts WHERE session_id = ? ORDER BY ts ASC",
+                (sess["session_id"],),
+            ).fetchall()
+            for p in prompts[-args.turns :]:
+                print(f"\n--- user ({fmt_ts(p['ts'])})")
+                print(p["display"][: args.chars])
+            return 0
+        if sess["summary"]:
+            print(f"summary: {sess['summary']}")
+
+        for t in selected:
+            print(f"\n--- #{t['seq']} {t['speaker']} ({fmt_ts(t['ts'])})")
+            body = t["text"]
+            if len(body) > args.chars:
+                print(body[: args.chars] + f"\n... [truncated {len(body) - args.chars} chars; use --chars]")
+            else:
+                print(body)
+        return 0
+
+
+def _fts_search_turns(
+    conn: sqlite3.Connection,
+    query: str,
+    sources: list[str],
+    roles: list[str],
+    since_ts: float | None,
+    project: str | None,
+    fetch_lim: int = 80,
+    order_by: str = "bm25(turns_fts), s.updated_at DESC",
+    max_per_session: int = 0,
+    limit: int = 0,
+    raise_on_error: bool = False,
+) -> list[dict[str, Any]]:
+    where_sql, params = _build_session_where(sources, roles=roles, since_ts=since_ts, project=project, alias="s")
+    sql = f"""
+        SELECT t.source, t.session_id, t.seq, t.ts, t.speaker,
+               snippet(turns_fts, 0, '[', ']', '...', 24) AS snip,
+               s.title, s.project, s.updated_at
+        FROM turns_fts
+        JOIN turns t ON t.id = turns_fts.rowid
+        JOIN sessions s ON s.source = t.source AND s.session_id = t.session_id
+        WHERE turns_fts MATCH ? AND {where_sql}
+        ORDER BY {order_by}
+        LIMIT ?
+    """
+    fts_q = sanitize_fts_query(query)
+    try:
+        rows = conn.execute(sql, [fts_q] + params + [fetch_lim]).fetchall()
+    except sqlite3.Error:
+        stripped = query.strip()
+        if not stripped:
+            if raise_on_error:
+                raise
+            return []
+        phrase_q = '"' + stripped.replace('"', '""') + '"'
+        try:
+            rows = conn.execute(sql, [phrase_q] + params + [fetch_lim]).fetchall()
+        except sqlite3.Error:
+            if raise_on_error:
+                raise
+            return []
+
+    out: list[dict[str, Any]] = []
+    per_sess: dict[tuple[str, str], int] = {}
+    for r in rows:
+        key = (r["source"], r["session_id"])
+        if max_per_session and per_sess.get(key, 0) >= max_per_session:
+            continue
+        per_sess[key] = per_sess.get(key, 0) + 1
+        out.append(
+            {
+                "source": r["source"],
+                "session_id": r["session_id"],
+                "seq": r["seq"],
+                "speaker": r["speaker"],
+                "ts": r["ts"] or r["updated_at"],
+                "title": r["title"] or "",
+                "project": shorten_home(r["project"]),
+                "snippet": " ".join((r["snip"] or "").split()),
+            }
+        )
+        if limit and len(out) >= limit:
+            break
+    return out
+
+
+def cmd_search(args: argparse.Namespace) -> int:
+    sources = resolve_sources(args.source)
+    since_ts = parse_since(args.since)
+    roles = allowed_roles(args.include_leads, args.include_subagents)
+    cfg = load_config()
+    emb_enabled = bool(cfg["embeddings"]["enabled"])
+
+    req_mode = args.mode
+    if req_mode == "vector" and not emb_enabled:
+        print(
+            "chatlog search: embeddings are off. Enable with: chatlog config embeddings on",
+            file=sys.stderr,
+        )
+        return 1
+
+    effective_mode = req_mode
+    fell_back = False
+    if req_mode == "auto":
+        effective_mode = "hybrid" if emb_enabled else "keyword"
+    elif req_mode == "hybrid" and not emb_enabled:
+        effective_mode = "keyword"
+        fell_back = True
+
+    vec_hits: list[dict[str, Any]] = []
+    fts_hits: list[dict[str, Any]] = []
+    was_cold = False
+    daemon_info: dict[str, Any] | None = None
+
+    with contextlib.closing(open_db()) as conn:
+        if not args.no_sync:
+            refresh_metadata(conn, sources)
+            parsed_cnt, parsed_sec = refresh_turns(
+                conn, sources, args.include_leads, args.include_subagents, since_ts, args.project
+            )
+            if parsed_cnt > 0 and not args.as_json:
+                print(f"(Indexed {parsed_cnt} updated transcripts in {parsed_sec:.1f}s)", file=sys.stderr)
+
+        if effective_mode in ("hybrid", "vector"):
+            if not args.no_sync:
+                sync_info, cold1 = daemon_call(
+                    {
+                        "op": "sync",
+                        "sources": sources,
+                        "roles": roles,
+                        "since_ts": since_ts,
+                        "project": args.project,
+                    },
+                    cfg=cfg,
+                    timeout=600.0,
+                )
+                was_cold = was_cold or cold1
+                if sync_info.get("chunks_added", 0) > 0 and not args.as_json:
+                    print(
+                        f"(Embedded {sync_info['chunks_added']} new chunks in {sync_info['seconds']:.1f}s; "
+                        f"{sync_info['total_chunks']} total)",
+                        file=sys.stderr,
+                    )
+
+            top_k = max(60, args.limit * 4) if args.limit else 200
+            vec_res, cold2 = daemon_call(
+                {
+                    "op": "search",
+                    "query": args.query,
+                    "top_k": top_k,
+                    "sources": sources,
+                    "roles": roles,
+                    "since_ts": since_ts,
+                    "project": args.project,
+                },
+                cfg=cfg,
+                timeout=60.0,
+            )
+            was_cold = was_cold or cold2
+            vec_hits = vec_res.get("results") or []
+            daemon_info = _ping_daemon()
+
+        if effective_mode in ("hybrid", "keyword"):
+            fts_hits = _fts_search_turns(
+                conn,
+                args.query,
+                sources=sources,
+                roles=roles,
+                since_ts=since_ts,
+                project=args.project,
+                fetch_lim=max(80, args.limit * 5) if args.limit else 200,
+            )
+
+    matches = fuse_hybrid_results(
+        vec_hits,
+        fts_hits,
+        limit=args.limit,
+        max_per_session=args.max_per_session,
+    )
+
+    if args.as_json:
+        print(
+            json.dumps(
+                {
+                    "query": args.query,
+                    "mode": effective_mode,
+                    "embeddings_enabled": emb_enabled,
+                    "daemon_cold_start": was_cold,
+                    "count": len(matches),
+                    "matches": matches,
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    for m in matches:
+        seq_lbl = f"#{m['seq_start']}" if m["seq_start"] == m["seq_end"] else f"#{m['seq_start']}-{m['seq_end']}"
+        tag = m.get("matched_by", effective_mode)
+        if m.get("vec_score") is not None:
+            tag = f"{tag} {m['vec_score']:.2f}"
+        head = f"{m['source']:6s} {fmt_ago(m['ts']):>4s}  {m['session_id'][:8]}  {seq_lbl:<8s} [{tag}]"
+        if m.get("title"):
+            head += f"  {m['title'][:58]}"
+        if m.get("project"):
+            head += f"  ({m['project']})"
+        print(head)
+        if m.get("user_preview"):
+            print(f"    user: {m['user_preview']}")
+        if m.get("asst_preview"):
+            print(f"    asst: {m['asst_preview']}")
+
+    if fell_back or (not emb_enabled and req_mode == "auto"):
+        print(
+            "(embeddings off; using FTS5 keyword search. Enable: chatlog config embeddings on)",
+            file=sys.stderr,
+        )
+
+    daemon_note = ""
+    if daemon_info:
+        state = "cold->warm" if was_cold else "warm"
+        rem_m = daemon_info["idle_remaining_s"] / 60.0
+        daemon_note = f"; daemon {state}, {rem_m:.1f}m idle left"
+    print(
+        f"{len(matches)} matches shown ({effective_mode}{daemon_note}). "
+        "Next: chatlog show <id_prefix> --seq <N>.",
+        file=sys.stderr,
+    )
+    return 0
+
+
+def cmd_config(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    section = args.section
+    action = args.action
+    value = args.value
+
+    if section is None:
+        ping = _ping_daemon()
+        chunk_cnt = ping["total_chunks"] if ping else _embed_db_chunk_count()
+        payload = {
+            "config_path": str(get_config_path()),
+            "config": cfg,
+            "embeddings_cache_chunks": chunk_cnt,
+            "daemon": ping or {"running": False},
+        }
+        if args.as_json:
+            print(json.dumps(payload, indent=2))
+            return 0
+        emb = cfg["embeddings"]
+        print(f"config:      {shorten_home(str(get_config_path()))}")
+        print(f"embeddings:  {'on' if emb['enabled'] else 'off'}")
+        print(f"model:       {emb['model']}")
+        print(f"idle_window: {emb['idle_timeout_seconds']}s ({emb['idle_timeout_seconds'] / 60:.1f}m)")
+        print(f"chunks:      {chunk_cnt}")
+        if ping:
+            print(f"daemon:      warm (pid {ping['pid']}, {ping['idle_remaining_s'] / 60:.1f}m idle left)")
+        else:
+            print("daemon:      stopped")
+        return 0
+
+    if section != "embeddings":
+        print(f"Unknown config section '{section}'. Supported: embeddings", file=sys.stderr)
+        return 1
+
+    if action in ("on", "enable", "true"):
+        cfg["embeddings"]["enabled"] = True
+        save_config(cfg)
+        print(
+            f"Embeddings enabled ({cfg['embeddings']['model']}, warm idle {cfg['embeddings']['idle_timeout_seconds']}s). "
+            "Run `chatlog index` to backfill or `chatlog search <query>` to index on demand."
+        )
+        return 0
+    if action in ("off", "disable", "false"):
+        cfg["embeddings"]["enabled"] = False
+        save_config(cfg)
+        stopped = _stop_daemon()
+        note = " Warm daemon stopped." if stopped else ""
+        print(f"Embeddings disabled.{note}")
+        return 0
+    if action == "stop":
+        stopped = _stop_daemon()
+        print("Warm embedding daemon stopped." if stopped else "Embedding daemon was not running.")
+        return 0
+    if action == "model":
+        if not value:
+            print("Usage: chatlog config embeddings model <model_name>", file=sys.stderr)
+            return 1
+        cfg["embeddings"]["model"] = value.strip()
+        save_config(cfg)
+        _stop_daemon()
+        print(f"Embedding model set to {cfg['embeddings']['model']} (index will rebuild on next sync).")
+        return 0
+    if action == "idle":
+        if not value:
+            print("Usage: chatlog config embeddings idle <seconds>", file=sys.stderr)
+            return 1
+        try:
+            secs = int(value)
+            if secs < 5:
+                raise ValueError
+        except ValueError:
+            print("Idle timeout must be an integer >= 5 seconds.", file=sys.stderr)
+            return 1
+        cfg["embeddings"]["idle_timeout_seconds"] = secs
+        save_config(cfg)
+        _stop_daemon()
+        print(f"Embedding daemon idle timeout set to {secs}s ({secs / 60:.1f}m).")
+        return 0
+
+    print(
+        "Usage: chatlog config [embeddings on|off|stop|model <name>|idle <seconds>]",
+        file=sys.stderr,
+    )
+    return 1
+
+
+def cmd_index(args: argparse.Namespace) -> int:
+    sources = resolve_sources(args.source)
+    since_ts = parse_since(args.since)
+    with contextlib.closing(open_db()) as conn:
+        t0 = time.time()
+        refresh_metadata(conn, sources)
+        t_meta = time.time() - t0
+        cnt, t_turns = refresh_turns(conn, sources, args.include_leads, args.include_subagents, since_ts, args.project)
+    db_sz = DEFAULT_DB_PATH.stat().st_size if DEFAULT_DB_PATH.exists() else 0
+    print(
+        f"Metadata synced in {t_meta:.2f}s; indexed {cnt} transcripts in {t_turns:.2f}s. "
+        f"Cache size: {human_bytes(db_sz)} ({shorten_home(str(DEFAULT_DB_PATH))})."
+    )
+
+    cfg = load_config()
+    want_embed = cfg["embeddings"]["enabled"]
+    if args.no_embeddings:
+        want_embed = False
+    elif args.embeddings:
+        want_embed = True
+
+    if want_embed:
+        roles = allowed_roles(args.include_leads, args.include_subagents)
+        sync_res, _cold = daemon_call(
+            {
+                "op": "sync",
+                "sources": sources,
+                "roles": roles,
+                "since_ts": since_ts,
+                "project": args.project,
+            },
+            cfg=cfg,
+            timeout=1800.0,
+        )
+        emb_sz = DEFAULT_EMBED_DB_PATH.stat().st_size if DEFAULT_EMBED_DB_PATH.exists() else 0
+        print(
+            f"Embeddings synced: +{sync_res['chunks_added']} chunks across {sync_res['sessions_updated']} sessions "
+            f"in {sync_res['seconds']:.2f}s ({sync_res['total_chunks']} total, {human_bytes(emb_sz)})."
+        )
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog="chatlog",
+        description="Progressive-disclosure session log search across Claude Code, Codex, and Antigravity.",
+    )
+    sp = ap.add_subparsers(dest="cmd", required=True)
+
+    def add_common(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--source", choices=["all", "claude", "codex", "agy"], default="all", help="Log source (default: all)")
+        p.add_argument("--since", help="Time window, e.g. 6h, 14d, 4w")
+        p.add_argument("--project", help="Substring filter on project path/name")
+        p.add_argument("--include-leads", action="store_true", help="Include configured lead and bot/temp-dir sessions")
+        p.add_argument("--include-subagents", action="store_true", help="Include spawned subagent sessions")
+        p.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+
+    p_stats = sp.add_parser("stats", help="Show session counts and raw MB before searching")
+    add_common(p_stats)
+
+    p_find = sp.add_parser("find", help="Fast metadata and prompt search (no full transcript parsing)")
+    p_find.add_argument("query", nargs="?", help="Optional substring to match in title/summary/prompts/project")
+    p_find.add_argument("--limit", type=int, default=25, help="Max sessions to print (default: 25, 0 for unlimited)")
+    add_common(p_find)
+
+    p_search = sp.add_parser(
+        "search",
+        aliases=["semantic"],
+        help="Conceptual + keyword hybrid search over conversation exchanges (falls back to FTS5 when embeddings are off)",
+    )
+    p_search.add_argument("query", help="Natural-language or keyword query")
+    p_search.add_argument(
+        "--mode",
+        choices=["auto", "hybrid", "vector", "keyword"],
+        default="auto",
+        help="Search mode (default: auto = hybrid when embeddings on, keyword when off)",
+    )
+    p_search.add_argument("--limit", type=int, default=15, help="Max results to return (default: 15)")
+    p_search.add_argument("--max-per-session", type=int, default=2, help="Max exchanges per session (default: 2)")
+    p_search.add_argument("--no-sync", action="store_true", help="Skip incremental index sync for faster repeat queries")
+    add_common(p_search)
+
+    p_grep = sp.add_parser("grep", help="Search human+assistant prose turns via lazy SQLite FTS5 cache")
+    p_grep.add_argument("query", help="Search query (FTS5 by default; use --literal or --regex for exact symbols)")
+    p_grep.add_argument("--literal", action="store_true", help="Case-insensitive exact substring search over prose turns")
+    p_grep.add_argument("--regex", action="store_true", help="Regex search over prose turns")
+    p_grep.add_argument("--include-tools", action="store_true", help="Search raw JSONL including tool outputs via rg")
+    p_grep.add_argument("--limit", type=int, default=30, help="Max total matches (default: 30)")
+    p_grep.add_argument("--max-per-session", type=int, default=3, help="Max matches per session (default: 3)")
+    add_common(p_grep)
+
+    p_show = sp.add_parser("show", help="Read clean conversation turns from a specific session")
+    p_show.add_argument("query", help="Session ID prefix or title substring")
+    p_show.add_argument("--turns", type=int, default=10, help="Number of turns to display (default: 10)")
+    p_show.add_argument("--seq", type=int, help="Center turns around turn number #N (from chatlog search)")
+    p_show.add_argument("--around", help="Center turns around the first turn matching this substring")
+    p_show.add_argument("--chars", type=int, default=1200, help="Max characters per turn (default: 1200)")
+    p_show.add_argument("--source", choices=["all", "claude", "codex", "agy"], default="all")
+    p_show.add_argument("--json", action="store_true", dest="as_json")
+
+    p_idx = sp.add_parser("index", help="Pre-warm the lazy SQLite FTS5 cache (and embeddings when enabled)")
+    p_idx.add_argument("--embeddings", action="store_true", help="Force embedding sync even if disabled in config")
+    p_idx.add_argument("--no-embeddings", action="store_true", help="Skip embedding sync")
+    add_common(p_idx)
+
+    p_cfg = sp.add_parser("config", help="View or update chatlog configuration (e.g. embeddings on/off)")
+    p_cfg.add_argument("section", nargs="?", help="Config section (embeddings)")
+    p_cfg.add_argument("action", nargs="?", help="Action: on | off | stop | model | idle")
+    p_cfg.add_argument("value", nargs="?", help="Optional value for model or idle")
+    p_cfg.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = build_parser()
+    args = ap.parse_args(argv)
+    dispatch = {
+        "stats": cmd_stats,
+        "find": cmd_find,
+        "search": cmd_search,
+        "semantic": cmd_search,
+        "grep": cmd_grep,
+        "show": cmd_show,
+        "index": cmd_index,
+        "config": cmd_config,
+    }
+    try:
+        return dispatch[args.cmd](args)
+    except (ValueError, re.error) as e:
+        print(f"chatlog {args.cmd}: {e}", file=sys.stderr)
+        return 2
+    except (RuntimeError, subprocess.SubprocessError) as e:
+        print(f"chatlog {args.cmd}: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

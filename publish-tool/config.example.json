@@ -1,0 +1,10 @@
+{
+  "source_repo": "~/Code/my-reusables",
+  "target_repo": "~/Code/my-public-tools",
+  "github_repo": null,
+  "scan_dir": ".",
+  "branch": "main",
+  "remote": "origin",
+  "catalog_path": null,
+  "noslop_readme_script": null
+}

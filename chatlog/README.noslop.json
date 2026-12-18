@@ -1,0 +1,237 @@
+{
+  "type": "readme",
+  "name": "chatlog",
+  "what": "A local CLI (`chatlog`) that searches Claude Code, Codex, and Antigravity session logs using SQLite FTS5 and optional local embeddings.",
+  "for": "Use this on macOS or Linux to search past agent conversations locally without sending transcripts off your machine.",
+  "elsewhere": [
+    {
+      "if": "You want Claude Code's built-in interactive session picker",
+      "go": "run `claude --resume` per the [Claude Code CLI reference](https://docs.anthropic.com/en/docs/claude-code/cli-reference)."
+    }
+  ],
+  "visitors": [
+    {
+      "who": "a developer looking to search past Claude Code, Codex, and Antigravity transcripts locally",
+      "stays": true
+    },
+    {
+      "who": "an engineer checking whether local embeddings can be toggled off",
+      "stays": true
+    },
+    {
+      "who": "someone trying to resume the current interactive Claude Code session inside the TUI",
+      "stays": false
+    }
+  ],
+  "questions": [
+    {
+      "q": "How do you install chatlog onto PATH?",
+      "a": "Run ./install.sh (or ./install.sh --in-place to symlink without copying)."
+    },
+    {
+      "q": "Where do chatlog config and SQLite cache files live?",
+      "a": "Config is in ~/.config/chatlog/config.json and caches live in ~/.cache/chatlog/."
+    },
+    {
+      "q": "How do you enable or disable local embeddings?",
+      "a": "Run chatlog config embeddings on or chatlog config embeddings off."
+    },
+    {
+      "q": "How do you include configured lead or bot sessions in results?",
+      "a": "Pass --include-leads (and --include-subagents for spawned subagent sessions)."
+    }
+  ],
+  "sections": [
+    {
+      "id": "install",
+      "heading": "Install the CLI",
+      "lead": "Requires Python 3.9+, with optional `rg` for tool-output search and `uv` for local embeddings.",
+      "blocks": [
+        {
+          "type": "commands",
+          "lines": [
+            {
+              "run": "./install.sh",
+              "does": "copy app files and symlink CLI"
+            },
+            {
+              "run": "./install.sh --in-place",
+              "does": "symlink ~/.local/bin/chatlog directly to this folder"
+            },
+            {
+              "run": "./install.sh --uninstall",
+              "does": "remove CLI symlink and app files; keep cache"
+            }
+          ]
+        },
+        {
+          "type": "note",
+          "text": "Add `~/.local/bin` to `PATH` if your shell does not find `chatlog` after installation."
+        }
+      ]
+    },
+    {
+      "id": "search",
+      "heading": "Search and read sessions",
+      "lead": "Metadata queries skip transcript parsing, while `grep` and `search` lazily tail prose turns into SQLite FTS5.",
+      "blocks": [
+        {
+          "type": "commands",
+          "lines": [
+            {
+              "run": "chatlog stats --since 14d",
+              "does": "preview session counts, size, and embedding status"
+            },
+            {
+              "run": "chatlog find \"auth\" --source codex --limit 15",
+              "does": "search titles, summaries, and prompts without parsing"
+            },
+            {
+              "run": "chatlog search \"token rotation\" --since 30d",
+              "does": "run hybrid vector and FTS5 search"
+            },
+            {
+              "run": "chatlog grep \"ORD-1042\" --literal",
+              "does": "match exact text across indexed prose turns"
+            },
+            {
+              "run": "chatlog grep \"tool_error\" --include-tools --since 7d",
+              "does": "scan raw JSONL including tool blocks via rg"
+            },
+            {
+              "run": "chatlog show 9c19aad1 --seq 14 --turns 8",
+              "does": "display clean conversation turns around turn #14"
+            },
+            {
+              "run": "chatlog index --since 30d",
+              "does": "pre-warm the local SQLite FTS5 and vector caches"
+            }
+          ]
+        },
+        {
+          "type": "note",
+          "text": "Subagents, temp-directory bot runs, and configured lead titles are hidden unless you pass `--include-leads` or `--include-subagents`."
+        }
+      ]
+    },
+    {
+      "id": "embeddings",
+      "heading": "Toggle optional local embeddings",
+      "lead": "When enabled, an auto-idle Unix-socket daemon embeds exchanges inside an isolated `uv` virtualenv using `BAAI/bge-small-en-v1.5`.",
+      "blocks": [
+        {
+          "type": "commands",
+          "lines": [
+            {
+              "run": "chatlog config",
+              "does": "show config path, chunk count, and daemon state"
+            },
+            {
+              "run": "chatlog config embeddings on",
+              "does": "enable hybrid vector search on demand"
+            },
+            {
+              "run": "chatlog config embeddings off",
+              "does": "fall back to keyword FTS5 and stop daemon"
+            },
+            {
+              "run": "chatlog config embeddings idle 600",
+              "does": "set daemon idle exit timeout in seconds"
+            },
+            {
+              "run": "chatlog config embeddings stop",
+              "does": "stop the running embedding daemon now"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": "Set `CHATLOG_EMBEDDINGS` to `0` or `1` to override embedding mode for one command. The daemon creates `~/.cache/chatlog/embed-venv` on first sync and exits after the idle window."
+        }
+      ]
+    },
+    {
+      "id": "sources",
+      "heading": "Log sources and role rules",
+      "lead": "`chatlog` scans local Claude, Codex, and Antigravity stores without following symlinked project or worktree directories.",
+      "blocks": [
+        {
+          "type": "table",
+          "columns": [
+            "Source",
+            "Discovered paths",
+            "Metadata read"
+          ],
+          "rows": [
+            [
+              "Claude Code",
+              "`~/.claude/projects/` and `history.jsonl`",
+              "Titles, `cwd`, and Desktop `postTurnSummary`"
+            ],
+            [
+              "Codex",
+              "Newest `state_*.sqlite` under `~/.codex/`",
+              "Threads, rollout paths, previews, subagent roles"
+            ],
+            [
+              "Antigravity",
+              "`~/.gemini/antigravity` and `antigravity-cli`",
+              "`conversation_summaries.db` and `transcript.jsonl`"
+            ]
+          ]
+        },
+        {
+          "type": "code",
+          "lang": "json",
+          "caption": "Optional role patterns in `~/.config/chatlog/config.json`",
+          "code": "{\n  \"bot_path_patterns\": [\"/tmp/\", \"/private/tmp/\", \"/var/folders/\"],\n  \"lead_title_patterns\": [\"^lead:\"]\n}"
+        }
+      ]
+    },
+    {
+      "id": "files",
+      "heading": "Files and tests",
+      "lead": "Standard library Python powers the CLI; the embedding daemon runs in its own `uv` venv with `fastembed` and `numpy`.",
+      "blocks": [
+        {
+          "type": "table",
+          "columns": [
+            "File",
+            "Purpose"
+          ],
+          "rows": [
+            [
+              "[chatlog](chatlog)",
+              "CLI, incremental transcript parsers, and FTS5 index"
+            ],
+            [
+              "[embed_daemon.py](embed_daemon.py)",
+              "Vector store and auto-idle Unix-socket server"
+            ],
+            [
+              "[install.sh](install.sh)",
+              "Installs app files and `~/.local/bin/chatlog` symlink"
+            ],
+            [
+              "[test_chatlog.py](test_chatlog.py)",
+              "Unit tests for parsing, FTS5, roles, and embeddings"
+            ]
+          ]
+        },
+        {
+          "type": "commands",
+          "lines": [
+            {
+              "run": "python3 -m unittest discover -s . -p 'test_*.py' -v",
+              "does": "run stdlib CLI and parser tests"
+            },
+            {
+              "run": "~/.cache/chatlog/embed-venv/bin/python -m unittest -v test_chatlog.py",
+              "does": "also run numpy embedding engine tests"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

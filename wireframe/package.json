@@ -1,0 +1,19 @@
+{
+  "name": "wireframe",
+  "version": "1.0.0",
+  "description": "Renders live web pages as gray-box wireframe PNGs with proposed placeholders.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=18.3.0"
+  },
+  "bin": {
+    "wireframe": "scripts/wireframe.mjs"
+  },
+  "scripts": {
+    "test": "node --test scripts/wireframe.test.mjs"
+  },
+  "dependencies": {
+    "playwright": "^1.50.0"
+  }
+}

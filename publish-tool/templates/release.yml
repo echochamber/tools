@@ -1,0 +1,101 @@
+name: Publish tool zips
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      tool:
+        description: "Tool folder name to publish (leave empty to publish all)"
+        required: false
+        default: ""
+
+concurrency:
+  group: publish-releases
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Find tools to publish
+        id: discover
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          CURRENT_SHA: ${{ github.sha }}
+          INPUT_TOOL: ${{ github.event.inputs.tool }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_TOOL" ]; then
+            tools="$INPUT_TOOL"
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ] || [ -z "$BEFORE_SHA" ] || [ "$BEFORE_SHA" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+            tools=$(git ls-tree --name-only -d HEAD | grep -v '^\.' || true)
+          else
+            tools=$(git diff --name-only "$BEFORE_SHA" "$CURRENT_SHA" | awk -F/ 'NF > 1 {print $1}' | sort -u | grep -v '^\.' || true)
+          fi
+
+          valid=""
+          for t in $tools; do
+            if [ -d "$t" ]; then
+              valid="${valid}${t} "
+            fi
+          done
+          valid=$(echo "$valid" | xargs || true)
+          echo "tools=$valid" >> "$GITHUB_OUTPUT"
+          echo "Tools to publish: ${valid:-<none>}"
+
+      - name: Package and update GitHub Releases
+        if: steps.discover.outputs.tools != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TOOLS: ${{ steps.discover.outputs.tools }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          short_sha="${SHA:0:7}"
+          updated_at=$(date -u +"%Y-%m-%d %H:%M UTC")
+
+          for tool in $TOOLS; do
+            tag="${tool}-latest"
+            zip_path="/tmp/${tool}.zip"
+            notes_path="/tmp/${tool}-notes.md"
+
+            rm -f "$zip_path" "$notes_path"
+            zip -r "$zip_path" "$tool" -x "*/.DS_Store" "*/__pycache__/*" "*.pyc" "*/README.noslop.json"
+            sha256=$(sha256sum "$zip_path" | awk '{print $1}')
+
+            cat > "$notes_path" <<EOF
+          Standalone zip package for **${tool}**.
+
+          - **Download:** [${tool}.zip](https://github.com/${REPO}/releases/download/${tag}/${tool}.zip)
+          - **Docs & source:** [${tool}/](https://github.com/${REPO}/tree/${REF_NAME}/${tool})
+          - **Updated:** ${updated_at} (\`${short_sha}\`)
+          - **SHA256:** \`${sha256}\`
+          EOF
+
+            git tag -f "$tag" "$SHA"
+            git push -f origin "refs/tags/$tag"
+
+            if gh release view "$tag" >/dev/null 2>&1; then
+              gh release upload "$tag" "$zip_path" --clobber
+              gh release edit "$tag" --title "${tool} (latest)" --notes-file "$notes_path"
+            else
+              gh release create "$tag" "$zip_path" \
+                --title "${tool} (latest)" \
+                --notes-file "$notes_path"
+            fi
+          done

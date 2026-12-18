@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Daily age-based file pruner driven by ~/.config/janitor/rules.json.
+  Template filled in by install.sh and installed to ~/Library/LaunchAgents/com.user.janitor.plist.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.user.janitor</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>__TOOL_DIR__/janitor.py</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>__TOOL_DIR__</string>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key>
+    <integer>5</integer>
+    <key>Minute</key>
+    <integer>30</integer>
+  </dict>
+  <key>RunAtLoad</key>
+  <false/>
+  <key>Nice</key>
+  <integer>10</integer>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>__HOME__</string>
+  </dict>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>StandardOutPath</key>
+  <string>__HOME__/Library/Logs/janitor.log</string>
+  <key>StandardErrorPath</key>
+  <string>__HOME__/Library/Logs/janitor.log</string>
+</dict>
+</plist>

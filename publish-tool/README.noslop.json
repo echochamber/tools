@@ -1,0 +1,222 @@
+{
+  "type": "readme",
+  "name": "publish-tool",
+  "what": "A terminal TUI and CLI that publishes opt-in tool folders from a source repository to a public GitHub monorepo.",
+  "for": "Use this when you maintain tools in a private repository and want per-tool manifests, diff previews, and rolling release zips.",
+  "elsewhere": [
+    {
+      "if": "You only want the GitHub Actions workflow that zips tool folders",
+      "go": "copy [templates/release.yml](templates/release.yml) into your target repository."
+    }
+  ],
+  "visitors": [
+    {
+      "who": "a maintainer setting up publish-tool to sync selected folders from a private repo to a public monorepo",
+      "stays": true
+    },
+    {
+      "who": "a contributor adding a publish.json manifest to opt a tool folder into publishing",
+      "stays": true
+    },
+    {
+      "who": "someone looking only for a GitHub Actions release workflow template",
+      "stays": false
+    }
+  ],
+  "questions": [
+    {
+      "q": "Where do you configure source and target repository paths?",
+      "a": "In ~/.config/publish-tool/config.json (copied from config.example.json), environment variables, or --source and --target flags"
+    },
+    {
+      "q": "How do you opt a tool folder into publishing?",
+      "a": "Add a publish.json manifest inside the tool folder with name, description, and include paths"
+    },
+    {
+      "q": "How do you preview staged changes without modifying the target repository?",
+      "a": "Run publish-tool --list, publish-tool --diff <tool>, or publish-tool --dry-run <tool>"
+    },
+    {
+      "q": "How do you run the tests?",
+      "a": "python3 -m unittest discover -p 'test_*.py'"
+    }
+  ],
+  "sections": [
+    {
+      "id": "install",
+      "heading": "Install and configure",
+      "lead": "Requires Python 3.9 or newer and git; install into ~/.local/bin, then configure source and target paths.",
+      "blocks": [
+        {
+          "type": "commands",
+          "lines": [
+            {
+              "run": "./install.sh",
+              "does": "copy files and link ~/.local/bin/publish-tool"
+            },
+            {
+              "run": "./install.sh --in-place",
+              "does": "symlink directly to this checkout instead"
+            },
+            {
+              "run": "cp config.example.json ~/.config/publish-tool/config.json",
+              "does": "create your config from the example"
+            }
+          ]
+        },
+        {
+          "type": "note",
+          "text": "CLI flags override environment variables, which override `~/.config/publish-tool/config.json`. Copy [templates/release.yml](templates/release.yml) and [templates/README.md](templates/README.md) into a new target repository."
+        }
+      ]
+    },
+    {
+      "id": "usage",
+      "heading": "Stage, diff, and publish tools",
+      "lead": "Run with no arguments for the interactive TUI, or pass flags and tool names on the command line.",
+      "blocks": [
+        {
+          "type": "commands",
+          "lines": [
+            {
+              "run": "publish-tool",
+              "does": "pick tools and inspect diffs in the TUI"
+            },
+            {
+              "run": "publish-tool --list",
+              "does": "print discovered tools and change counts"
+            },
+            {
+              "run": "publish-tool --diff my-tool",
+              "does": "print the unified diff for one tool"
+            },
+            {
+              "run": "publish-tool --dry-run my-tool",
+              "does": "preview additions, edits, and deletions safely"
+            },
+            {
+              "run": "publish-tool my-tool",
+              "does": "pull, confirm, commit, and push selected tools"
+            }
+          ]
+        },
+        {
+          "type": "list",
+          "items": [
+            {
+              "name": "Up / Down or j / k",
+              "says": "Move the cursor across discovered tools."
+            },
+            {
+              "name": "Space or a",
+              "says": "Toggle one tool or toggle all changed tools."
+            },
+            {
+              "name": "d",
+              "says": "View the unified diff for the highlighted tool in your pager."
+            },
+            {
+              "name": "Enter or q / Esc",
+              "says": "Confirm selection to publish, or quit without changes."
+            }
+          ]
+        },
+        {
+          "type": "note",
+          "text": "Real publishes verify a clean target working tree on the configured branch and pull with `--ff-only` before prompting."
+        }
+      ]
+    },
+    {
+      "id": "manifest",
+      "heading": "Opt a tool into publishing",
+      "lead": "Add a `publish.json` manifest inside each tool directory that you want discovered and staged.",
+      "blocks": [
+        {
+          "type": "code",
+          "lang": "json",
+          "caption": "Example publish.json manifest inside a tool directory.",
+          "code": "{\n  \"name\": \"my-tool\",\n  \"description\": \"Short summary shown in the TUI and root README table.\",\n  \"include\": [\"bin/my-tool\", \"README.md\", \"LICENSE\"],\n  \"overlay\": \"publish\",\n  \"exclude\": [\"*.log\"]\n}"
+        },
+        {
+          "type": "list",
+          "items": [
+            {
+              "name": "name",
+              "says": "Target folder name in the public repository (defaults to the directory name)."
+            },
+            {
+              "name": "description",
+              "says": "Summary printed in lists, the TUI, and the target README table."
+            },
+            {
+              "name": "include",
+              "says": "Relative files or folders copied from the tool directory into staging."
+            },
+            {
+              "name": "overlay",
+              "says": "Optional subfolder overlaid on top of staged files and excluded from include copies."
+            },
+            {
+              "name": "exclude",
+              "says": "Extra glob patterns to skip alongside `.DS_Store`, `__pycache__`, `*.pyc`, and `publish.json`."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "files",
+      "heading": "Files and tests",
+      "lead": "Scripts, templates, and standard library tests run directly from this folder.",
+      "blocks": [
+        {
+          "type": "table",
+          "columns": [
+            "File",
+            "Purpose"
+          ],
+          "rows": [
+            [
+              "`publish-tool`",
+              "CLI and curses TUI executable"
+            ],
+            [
+              "[install.sh](install.sh)",
+              "Portable macOS and Linux installer"
+            ],
+            [
+              "[config.example.json](config.example.json)",
+              "Starter JSON config template"
+            ],
+            [
+              "[templates/release.yml](templates/release.yml)",
+              "GitHub Actions workflow for tool zips"
+            ],
+            [
+              "[templates/README.md](templates/README.md)",
+              "Starter target README with table markers"
+            ],
+            [
+              "[test_publish_tool.py](test_publish_tool.py)",
+              "Standard library unit and git integration tests"
+            ],
+            [
+              "[LICENSE](LICENSE)",
+              "MIT license text"
+            ]
+          ]
+        },
+        {
+          "type": "commands",
+          "lines": [
+            {
+              "run": "python3 -m unittest discover -p 'test_*.py' -v",
+              "does": "run the unit and local git tests"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

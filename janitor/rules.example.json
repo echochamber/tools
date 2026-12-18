@@ -1,0 +1,34 @@
+[
+  {
+    "name": "example-render-cache",
+    "path": "~/.cache/example-app/renders",
+    "recursive": false,
+    "match": [
+      "*.png",
+      "*.tmp"
+    ],
+    "exclude": [
+      "pinned.png",
+      "index.json"
+    ],
+    "max_age_days": 14,
+    "enabled": true,
+    "why": "Cached render frames older than 14 days can be regenerated on demand; pinned.png and index.json stay."
+  },
+  {
+    "name": "example-app-logs",
+    "path": "~/Library/Logs/example-app",
+    "recursive": true,
+    "match": [
+      "*.log",
+      "*.gz"
+    ],
+    "exclude": [
+      "current.log",
+      "*.lock"
+    ],
+    "max_age_days": 30,
+    "enabled": true,
+    "why": "Rotated application logs older than 30 days, keeping the active log and any lock files."
+  }
+]

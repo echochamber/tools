@@ -1,0 +1,212 @@
+{
+  "type": "readme",
+  "name": "janitor",
+  "what": "A scheduled macOS file pruner that deletes old regular files matching JSON rules.",
+  "for": "Use janitor to prune growing caches, render folders, or logs by age while leaving directories, symlinks, and macOS bundles untouched.",
+  "elsewhere": [
+    {
+      "if": "You want Apple's built-in cache and Trash storage cleanup",
+      "go": "see [Optimize storage space on your Mac](https://support.apple.com/en-us/102624)."
+    }
+  ],
+  "visitors": [
+    {
+      "who": "a macOS user setting up scheduled age-based cleanup for caches or logs",
+      "stays": true
+    },
+    {
+      "who": "an engineer auditing symlink safety, mtime checks, and macOS privacy permissions",
+      "stays": true
+    },
+    {
+      "who": "someone looking for Apple's built-in Storage settings or Time Machine snapshot thinning",
+      "stays": false
+    }
+  ],
+  "questions": [
+    {
+      "q": "Where does janitor look for active rules by default?",
+      "a": "At JANITOR_RULES if set, or ${XDG_CONFIG_HOME:-~/.config}/janitor/rules.json."
+    },
+    {
+      "q": "Does install.sh turn on any deletion rules automatically?",
+      "a": "No. When missing, install.sh writes an empty [] array to ~/.config/janitor/rules.json."
+    },
+    {
+      "q": "Why does max_age_days check mtime instead of atime?",
+      "a": "APFS mounts do not reliably update access time (atime) on file reads, so janitor checks last modified time (mtime)."
+    },
+    {
+      "q": "What macOS permission does the scheduled job need for protected folders like ~/Desktop or ~/Documents?",
+      "a": "Full Disk Access for the Xcode Command Line Tools Python.app bundle behind /usr/bin/python3."
+    },
+    {
+      "q": "What happens to the 05:30 schedule if the Mac is asleep vs powered off?",
+      "a": "launchd runs the missed job after wake from sleep, and skips it if powered off or logged out."
+    }
+  ],
+  "sections": [
+    {
+      "id": "install",
+      "heading": "Install and schedule on macOS",
+      "lead": "Requires macOS and Python 3.9+ from Xcode Command Line Tools (`/usr/bin/python3`), using standard library modules only.",
+      "blocks": [
+        {
+          "type": "commands",
+          "lines": [
+            {
+              "run": "./install.sh",
+              "does": "copy app, load launchd agent, create empty config"
+            },
+            {
+              "run": "./install.sh --in-place",
+              "does": "run from this folder without copying"
+            },
+            {
+              "run": "./install.sh --print | plutil -lint -",
+              "does": "print and validate the launchd plist"
+            },
+            {
+              "run": "./install.sh --uninstall",
+              "does": "unload agent and remove app; keep config"
+            }
+          ]
+        },
+        {
+          "type": "note",
+          "text": "When `~/.config/janitor/rules.json` is missing, `./install.sh` writes an empty `[]` array. Nothing is deleted until you add rules."
+        }
+      ]
+    },
+    {
+      "id": "rules",
+      "heading": "Configure cleanup rules",
+      "lead": "Active rules come from `--rules`, `JANITOR_RULES`, or `${XDG_CONFIG_HOME:-~/.config}/janitor/rules.json`, starting from [rules.example.json](rules.example.json).",
+      "blocks": [
+        {
+          "type": "table",
+          "columns": [
+            "Field",
+            "Rule setting"
+          ],
+          "rows": [
+            [
+              "`name`",
+              "Unique label used in logs and `--only`"
+            ],
+            [
+              "`path`",
+              "Absolute directory (`~` expands); protected system roots are rejected"
+            ],
+            [
+              "`max_age_days`",
+              "Delete regular files whose mtime exceeds N days (minimum 1)"
+            ],
+            [
+              "`match`",
+              "Case-insensitive basename glob list (default `[\"*\"]`)"
+            ],
+            [
+              "`exclude`",
+              "Case-insensitive basename globs kept even if matched (default `[]`)"
+            ],
+            [
+              "`recursive`",
+              "Walk subdirectories while skipping bundles like `.app` (default `false`)"
+            ],
+            [
+              "`enabled`",
+              "Set `false` to pause a rule (default `true`)"
+            ]
+          ]
+        },
+        {
+          "type": "commands",
+          "lines": [
+            {
+              "run": "janitor --dry-run -v",
+              "does": "list candidate files without deleting anything"
+            },
+            {
+              "run": "janitor --only example-render-cache",
+              "does": "run one named rule immediately"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "runtime",
+      "heading": "Timestamps, permissions, and schedule",
+      "lead": "Understand how APFS timestamps, TCC privacy, and launchd wake behavior govern scheduled runs.",
+      "blocks": [
+        {
+          "type": "list",
+          "items": [
+            {
+              "name": "Last modified time (mtime)",
+              "says": "APFS skips atime updates on normal reads, so `max_age_days` measures mtime rather than atime."
+            },
+            {
+              "name": "Full Disk Access (TCC)",
+              "says": "Rules targeting protected folders like Desktop or Documents need Full Disk Access on `/usr/bin/python3` CLT `Python.app`."
+            },
+            {
+              "name": "Sleep vs power off",
+              "says": "The `05:30` StartCalendarInterval schedule runs after wake from sleep, and skips missed runs if powered off."
+            },
+            {
+              "name": "Symlink and bundle safety",
+              "says": "Walks open `dir_fd` handles with `O_NOFOLLOW`, skips macOS bundle directories, and never deletes symlinks or folders."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "files",
+      "heading": "Files and unit tests",
+      "lead": "Every component uses the Python 3.9+ standard library and macOS built-in tools.",
+      "blocks": [
+        {
+          "type": "table",
+          "columns": [
+            "File",
+            "Purpose"
+          ],
+          "rows": [
+            [
+              "[janitor.py](janitor.py)",
+              "Schema validator, `dir_fd` pruner, and CLI"
+            ],
+            [
+              "[rules.example.json](rules.example.json)",
+              "Sample rules using `match`, `exclude`, and `recursive`"
+            ],
+            [
+              "[com.user.janitor.plist](com.user.janitor.plist)",
+              "launchd template for daily `05:30` runs to `~/Library/Logs/janitor.log`"
+            ],
+            [
+              "[install.sh](install.sh)",
+              "macOS launchd installer, plist renderer, and uninstaller"
+            ],
+            [
+              "[test_janitor.py](test_janitor.py)",
+              "Standard library unit tests"
+            ]
+          ]
+        },
+        {
+          "type": "commands",
+          "lines": [
+            {
+              "run": "/usr/bin/python3 -m unittest discover -s . -p 'test_*.py' -v",
+              "does": "run the unit test suite on system Python"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
