@@ -1,0 +1,225 @@
+{
+  "type": "readme",
+  "name": "agent-telemetry",
+  "what": "A local OpenTelemetry receiver and SQLite CLI (`agent-otel`) that tracks coding agent token spend, cache hits, and skill costs.",
+  "for": "Use this on macOS to measure Claude Code, Codex, and Antigravity usage locally without sending telemetry off your machine.",
+  "elsewhere": [
+    {
+      "if": "You want a hosted team dashboard or shared collector",
+      "go": "point your agents at the [OpenTelemetry Collector](https://opentelemetry.io/docs/collector/) instead."
+    }
+  ],
+  "visitors": [
+    {
+      "who": "a Claude Code user who wants local token and skill cost reports",
+      "stays": true
+    },
+    {
+      "who": "an engineer evaluating whether prompt text leaves the machine",
+      "stays": true
+    },
+    {
+      "who": "a team lead looking for a hosted multi-user SaaS telemetry dashboard",
+      "stays": false
+    }
+  ],
+  "questions": [
+    {
+      "q": "Does agent-telemetry log prompt text or assistant responses?",
+      "a": "No. Prompt text, assistant responses, thinking, and tool parameters are never logged."
+    },
+    {
+      "q": "What command installs the launchd receiver and agent-otel symlink?",
+      "a": "./install.sh"
+    },
+    {
+      "q": "Where do local port, output, or project-forwarding overrides go?",
+      "a": "~/.config/agent-telemetry/config.json"
+    },
+    {
+      "q": "Which port does the local OTLP receiver listen on by default?",
+      "a": "127.0.0.1:4320"
+    }
+  ],
+  "sections": [
+    {
+      "id": "install",
+      "heading": "Install on macOS",
+      "lead": "Needs Node.js 20+, Python 3.9+, and macOS `launchd` (on Linux, run `node receiver.mjs` under systemd).",
+      "blocks": [
+        {
+          "type": "commands",
+          "lines": [
+            {
+              "run": "./install.sh",
+              "does": "copy app files, load launchd agent, symlink agent-otel"
+            },
+            {
+              "run": "curl -s http://127.0.0.1:4320/health",
+              "does": "confirm the local receiver is listening"
+            },
+            {
+              "run": "./install.sh --in-place",
+              "does": "run from the current folder without copying"
+            },
+            {
+              "run": "./install.sh --uninstall",
+              "does": "remove launchd agent and app files; keep data"
+            }
+          ]
+        },
+        {
+          "type": "note",
+          "text": "Add `export PATH=\"$HOME/.local/bin:$PATH\"` to `~/.zshrc` if `~/.local/bin` is not already on your `PATH`."
+        }
+      ]
+    },
+    {
+      "id": "harnesses",
+      "heading": "Wire up agent harnesses",
+      "lead": "Point each harness at `http://127.0.0.1:4320/v1/logs` and optionally enable skill hooks.",
+      "blocks": [
+        {
+          "type": "code",
+          "lang": "json",
+          "caption": "Claude Code OTLP env in `~/.claude/settings.json`",
+          "code": "{\n  \"env\": {\n    \"CLAUDE_CODE_ENABLE_TELEMETRY\": \"1\",\n    \"OTEL_LOGS_EXPORTER\": \"otlp\",\n    \"OTEL_METRICS_EXPORTER\": \"none\",\n    \"OTEL_EXPORTER_OTLP_PROTOCOL\": \"http/json\",\n    \"OTEL_EXPORTER_OTLP_LOGS_ENDPOINT\": \"http://127.0.0.1:4320/v1/logs\",\n    \"OTEL_LOG_USER_PROMPTS\": \"0\",\n    \"OTEL_LOG_ASSISTANT_RESPONSES\": \"0\",\n    \"OTEL_LOG_TOOL_DETAILS\": \"0\"\n  }\n}"
+        },
+        {
+          "type": "code",
+          "lang": "json",
+          "caption": "Optional Claude Code `PostToolUse` hook for skill cost attribution",
+          "code": "{\n  \"matcher\": \"Skill|Read\",\n  \"hooks\": [\n    {\n      \"type\": \"command\",\n      \"command\": \"python3 \\\"$HOME/.local/share/agent-telemetry/app/skill-hook.py\\\" claude\",\n      \"timeout\": 2\n    }\n  ]\n}"
+        },
+        {
+          "type": "code",
+          "lang": "toml",
+          "caption": "Codex OTLP export in `~/.codex/config.toml`",
+          "code": "[otel]\nlog_user_prompt = false\n\n[otel.exporter.otlp-http]\nendpoint = \"http://127.0.0.1:4320/v1/logs\"\nprotocol = \"json\""
+        },
+        {
+          "type": "code",
+          "lang": "json",
+          "caption": "Antigravity `Stop` hook in `~/.gemini/config/hooks.json`",
+          "code": "{\n  \"hooks\": {\n    \"Stop\": [\n      {\n        \"hooks\": [\n          {\n            \"type\": \"command\",\n            \"command\": \"python3 \\\"$HOME/.local/share/agent-telemetry/app/ship-antigravity.py\\\" --hook\"\n          }\n        ]\n      }\n    ]\n  }\n}"
+        }
+      ]
+    },
+    {
+      "id": "query",
+      "heading": "Query usage and skill costs",
+      "lead": "`agent-otel` lazily indexes `~/.local/share/agent-telemetry/events.jsonl` into SQLite on demand.",
+      "blocks": [
+        {
+          "type": "commands",
+          "lines": [
+            {
+              "run": "agent-otel status",
+              "does": "show receiver health and indexed totals"
+            },
+            {
+              "run": "agent-otel skills --since 30d --files",
+              "does": "rank skills with progressive-disclosure file reach"
+            },
+            {
+              "run": "agent-otel skills --since 30d --by-harness",
+              "does": "split skill cost by harness"
+            },
+            {
+              "run": "agent-otel compare --skill my-skill --by-version",
+              "does": "compare skill runs across SKILL.md SHA-256 hashes"
+            },
+            {
+              "run": "agent-otel session <id_prefix>",
+              "does": "show turn-by-turn tokens, cache hits, and compactions"
+            },
+            {
+              "run": "agent-otel sync --backfill 14d",
+              "does": "ship Antigravity transcripts and backfill Claude history"
+            }
+          ]
+        },
+        {
+          "type": "note",
+          "text": "Prompt text, assistant responses, thinking, and tool parameters are stripped and never written to disk."
+        }
+      ]
+    },
+    {
+      "id": "config",
+      "heading": "Override config locally",
+      "lead": "Create `~/.config/agent-telemetry/config.json` to override defaults from `config.json` across both Node and Python tools.",
+      "blocks": [
+        {
+          "type": "code",
+          "lang": "json",
+          "caption": "Example `~/.config/agent-telemetry/config.json` for per-project forwarding",
+          "code": "{\n  \"forward_projects\": [\"my-isolated-project\"],\n  \"forward_endpoint\": \"http://127.0.0.1:4319/v1/logs\",\n  \"store_forwarded\": false\n}"
+        },
+        {
+          "type": "note",
+          "text": "Set `AGENT_TELEMETRY_URL` to override the receiver URL for a single command."
+        }
+      ]
+    },
+    {
+      "id": "files",
+      "heading": "Files and tests",
+      "lead": "Zero external dependencies: Node 20+ stdlib for the receiver and Python 3.9+ stdlib for CLI and hooks.",
+      "blocks": [
+        {
+          "type": "table",
+          "columns": [
+            "File",
+            "Purpose"
+          ],
+          "rows": [
+            [
+              "`receiver.mjs`",
+              "HTTP OTLP and skill-event receiver on 127.0.0.1:4320"
+            ],
+            [
+              "`agent-otel`",
+              "SQLite indexer and CLI for status, skills, compare, session, sync"
+            ],
+            [
+              "`skill-hook.py`",
+              "PostToolUse hook that fingerprints skill file reads"
+            ],
+            [
+              "`ship-antigravity.py`",
+              "Incremental Antigravity transcript-to-OTLP shipper"
+            ],
+            [
+              "`install.sh`",
+              "Installs launchd plist (`com.user.agent-telemetry.plist`) and CLI link"
+            ],
+            [
+              "`config.json`",
+              "Default port, output path, and forwarding settings"
+            ]
+          ]
+        },
+        {
+          "type": "commands",
+          "lines": [
+            {
+              "run": "node --test receiver.test.mjs",
+              "does": "run receiver normalization and HTTP tests"
+            },
+            {
+              "run": "python3 -m unittest discover -s . -p 'test_*.py' -v",
+              "does": "run CLI, hook, and shipper unit tests"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "overrides": [
+    {
+      "check": "section \"harnesses\" code: 1 to 15 lines of 80 characters",
+      "why": "JSON hook strings with space-safe $HOME paths cannot wrap across lines without invalidating the JSON."
+    }
+  ]
+}

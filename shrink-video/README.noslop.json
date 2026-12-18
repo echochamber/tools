@@ -1,0 +1,215 @@
+{
+  "type": "readme",
+  "name": "shrink-video",
+  "what": "A macOS `launchd` watcher and `ffmpeg` script that writes smaller H.264 MP4 copies beside new screen recordings.",
+  "for": "Use this on macOS when `Screen Recording ... .mov` files are too large to share and you want automatic small copies.",
+  "elsewhere": [
+    {
+      "if": "You only want to compress one video without installing a background job",
+      "go": "run [scripts/shrink-video.sh](scripts/shrink-video.sh) directly from the command line."
+    }
+  ],
+  "visitors": [
+    {
+      "who": "a Mac user whose Cmd+Shift+5 screen recordings are too big for Slack",
+      "stays": true
+    },
+    {
+      "who": "a user checking how to pause or uninstall the launchd watcher",
+      "stays": true
+    },
+    {
+      "who": "someone looking for a video editor to trim or crop clips",
+      "stays": false
+    }
+  ],
+  "questions": [
+    {
+      "q": "What dependency must be installed before running install.sh?",
+      "a": "ffmpeg (via brew install ffmpeg)"
+    },
+    {
+      "q": "How do you temporarily pause automatic shrinking?",
+      "a": "Set enabled = false in ~/.config/shrink-video.conf"
+    },
+    {
+      "q": "Does shrink-video modify or delete the original .mov recording?",
+      "a": "No, the original file is never changed."
+    },
+    {
+      "q": "How do you watch a custom folder instead of the macOS screenshot folder?",
+      "a": "Run ./install.sh <folder>"
+    }
+  ],
+  "sections": [
+    {
+      "id": "install",
+      "heading": "Install automatic shrinking",
+      "lead": "Needs macOS and `ffmpeg` (`brew install ffmpeg`); copies itself to `~/.local/share/shrink-video` so you can delete the zip.",
+      "blocks": [
+        {
+          "type": "commands",
+          "lines": [
+            {
+              "run": "brew install ffmpeg",
+              "does": "install ffmpeg if missing"
+            },
+            {
+              "run": "./install.sh",
+              "does": "watch your macOS screenshot folder and load launchd"
+            },
+            {
+              "run": "./install.sh ~/Movies/Recordings",
+              "does": "watch a custom folder instead"
+            }
+          ]
+        },
+        {
+          "type": "steps",
+          "items": [
+            {
+              "do": "Copy files to ~/.local/share/shrink-video",
+              "detail": "Deleting the unzipped download folder will not break the job."
+            },
+            {
+              "do": "Create ~/.config/shrink-video.conf",
+              "detail": "Controls the on/off switch without restarting launchd."
+            },
+            {
+              "do": "Load the LaunchAgent",
+              "detail": "Fills `com.user.shrink-recordings.plist` into `~/Library/LaunchAgents/` and runs `launchctl bootstrap`."
+            }
+          ]
+        },
+        {
+          "type": "note",
+          "text": "If the watched folder is Desktop, Documents, or Downloads, allow `python3` under System Settings > Privacy & Security > Files and Folders."
+        }
+      ]
+    },
+    {
+      "id": "use",
+      "heading": "Use, pause, or shrink by hand",
+      "lead": "Record with `Cmd+Shift+5`; notifications mark start and finish, and the original `.mov` stays untouched.",
+      "blocks": [
+        {
+          "type": "list",
+          "items": [
+            {
+              "name": "Output sizing",
+              "says": "Encodes H.264 at 75% width (capped at 2560px); deletes the MP4 if it is not smaller."
+            },
+            {
+              "name": "Backlog safety",
+              "says": "Skips recordings older than one hour so installing does not convert old files."
+            },
+            {
+              "name": "Turn on or off",
+              "says": "Set `enabled = true` or `false` in `~/.config/shrink-video.conf`."
+            }
+          ]
+        },
+        {
+          "type": "commands",
+          "lines": [
+            {
+              "run": "scripts/shrink-video.sh \"video.mov\"",
+              "does": "shrink one video at 75% width"
+            },
+            {
+              "run": "scripts/shrink-video.sh \"video.mov\" --full-size",
+              "does": "keep original resolution with H.264 compression"
+            },
+            {
+              "run": "scripts/shrink-video.sh \"video.mov\" --width 1280",
+              "does": "shrink to an explicit pixel width"
+            }
+          ]
+        },
+        {
+          "type": "note",
+          "text": "After `./install.sh`, the same script lives at `~/.local/share/shrink-video/scripts/shrink-video.sh`."
+        }
+      ]
+    },
+    {
+      "id": "troubleshoot",
+      "heading": "Troubleshoot or uninstall",
+      "lead": "Check the launchd log if a recording produces no notification within a minute.",
+      "blocks": [
+        {
+          "type": "commands",
+          "lines": [
+            {
+              "run": "tail -50 ~/Library/Logs/shrink-recordings.log",
+              "does": "read recent watcher output and ffmpeg errors"
+            },
+            {
+              "run": "launchctl list | grep shrink-recordings",
+              "does": "confirm the LaunchAgent is loaded"
+            },
+            {
+              "run": "~/.local/share/shrink-video/uninstall.sh",
+              "does": "stop launchd and remove installed tool files"
+            }
+          ]
+        },
+        {
+          "type": "note",
+          "text": "The watcher matches English macOS names (`Screen Recording ... .mov`); edit `RECORDING` in `scripts/shrink-new-recordings.py` for other locales."
+        },
+        {
+          "type": "more",
+          "summary": "Optional: link SKILL.md for Claude Code",
+          "text": [
+            "Run `mkdir -p ~/.claude/skills && ln -s ~/.local/share/shrink-video ~/.claude/skills/shrink-video` to expose `SKILL.md` inside Claude Code."
+          ]
+        }
+      ]
+    },
+    {
+      "id": "files",
+      "heading": "Files in this folder",
+      "lead": "Every script and template needed for standalone installation lives here.",
+      "blocks": [
+        {
+          "type": "table",
+          "columns": [
+            "File",
+            "Purpose"
+          ],
+          "rows": [
+            [
+              "`install.sh`",
+              "Copies tool files, writes plist, and loads launchd"
+            ],
+            [
+              "`uninstall.sh`",
+              "Unloads launchd job and removes installed files"
+            ],
+            [
+              "`com.user.shrink-recordings.plist`",
+              "LaunchAgent template watched on your recordings folder"
+            ],
+            [
+              "`shrink-video.conf`",
+              "Default on/off config copied to ~/.config/shrink-video.conf"
+            ],
+            [
+              "`scripts/shrink-video.sh`",
+              "Encodes one video to a smaller H.264 MP4"
+            ],
+            [
+              "`scripts/shrink-new-recordings.py`",
+              "Detects settled new recordings and runs the encoder"
+            ],
+            [
+              "`SKILL.md`",
+              "Optional Claude Code skill definition"
+            ]
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -1,42 +1,30 @@
-# Agent Telemetry (`agent-otel`)
+# agent-telemetry
 
-## When you need this
+A local OpenTelemetry receiver and SQLite CLI (`agent-otel`) that tracks coding agent token spend, cache hits, and skill costs.
 
-Use `agent-otel` to track local token usage, cache hit ratio, idle-gap cache busts, compactions, and per-skill costs across Claude Code, Codex, and Antigravity (Gemini) without sending anything off your Mac. Prompt text, assistant responses, thinking, and tool parameters/outputs are never logged.
+Use this on macOS to measure Claude Code, Codex, and Antigravity usage locally without sending telemetry off your machine.
 
-## Requirements
+- **You want a hosted team dashboard or shared collector:** point your agents at the [OpenTelemetry Collector](https://opentelemetry.io/docs/collector/) instead.
 
-- macOS (`launchd` for the background receiver; on Linux you can run `node receiver.mjs` under systemd)
-- Node.js 20+ (zero external npm dependencies)
-- Python 3.9+ (stdlib only)
+## Install on macOS
 
-## Install
+Needs Node.js 20+, Python 3.9+, and macOS `launchd` (on Linux, run `node receiver.mjs` under systemd).
 
-```sh
-cd path/to/agent-telemetry
-./install.sh
+```bash
+./install.sh                           # copy app files, load launchd agent, symlink agent-otel
+curl -s http://127.0.0.1:4320/health   # confirm the local receiver is listening
+./install.sh --in-place                # run from the current folder without copying
+./install.sh --uninstall               # remove launchd agent and app files; keep data
 ```
 
-`install.sh` copies the tool to `~/.local/share/agent-telemetry/app` (so you can delete the unzipped folder), symlinks `agent-otel` into `~/.local/bin/agent-otel`, and loads `~/Library/LaunchAgents/com.user.agent-telemetry.plist` listening on `127.0.0.1:4320`.
+> [!NOTE]
+> Add `export PATH="$HOME/.local/bin:$PATH"` to `~/.zshrc` if `~/.local/bin` is not already on your `PATH`.
 
-If `~/.local/bin` is not already on your `PATH`, add `export PATH="$HOME/.local/bin:$PATH"` to `~/.zshrc`.
+## Wire up agent harnesses
 
-Verify the receiver is up:
+Point each harness at `http://127.0.0.1:4320/v1/logs` and optionally enable skill hooks.
 
-```sh
-curl -s http://127.0.0.1:4320/health
-```
-
-Other installer flags:
-- `./install.sh --in-place`: run directly from the current folder instead of copying to `~/.local/share/agent-telemetry/app`.
-- `./install.sh --print`: preview the generated plist without modifying anything.
-- `./install.sh --uninstall`: stop the launchd agent and remove installed app files (keeps your telemetry data in `~/.local/share/agent-telemetry/`).
-
-## Wire up your agent harnesses
-
-### Claude Code (`~/.claude/settings.json`)
-
-Add OTLP export under `"env"`:
+Claude Code OTLP env in `~/.claude/settings.json`
 
 ```json
 {
@@ -53,7 +41,7 @@ Add OTLP export under `"env"`:
 }
 ```
 
-Optional skill cost tracking under `"hooks"` -> `"PostToolUse"`:
+Optional Claude Code `PostToolUse` hook for skill cost attribution
 
 ```json
 {
@@ -68,7 +56,7 @@ Optional skill cost tracking under `"hooks"` -> `"PostToolUse"`:
 }
 ```
 
-### Codex (`~/.codex/config.toml`)
+Codex OTLP export in `~/.codex/config.toml`
 
 ```toml
 [otel]
@@ -79,9 +67,7 @@ endpoint = "http://127.0.0.1:4320/v1/logs"
 protocol = "json"
 ```
 
-### Antigravity (`~/.gemini/config/hooks.json`)
-
-Add a `Stop` hook so transcripts are shipped incrementally to `:4320/v1/logs`:
+Antigravity `Stop` hook in `~/.gemini/config/hooks.json`
 
 ```json
 {
@@ -100,21 +86,27 @@ Add a `Stop` hook so transcripts are shipped incrementally to `:4320/v1/logs`:
 }
 ```
 
-## Common commands
+## Query usage and skill costs
 
-```sh
-agent-otel status
-agent-otel skills --since 30d --files
-agent-otel skills --since 30d --by-harness
-agent-otel compare --skill my-skill --by-version
-agent-otel compare --skill my-skill --before 2026-12-05 --after 2026-12-05
-agent-otel session <id_prefix>
-agent-otel sync --backfill 14d
+`agent-otel` lazily indexes `~/.local/share/agent-telemetry/events.jsonl` into SQLite on demand.
+
+```bash
+agent-otel status                                  # show receiver health and indexed totals
+agent-otel skills --since 30d --files              # rank skills with progressive-disclosure file reach
+agent-otel skills --since 30d --by-harness         # split skill cost by harness
+agent-otel compare --skill my-skill --by-version   # compare skill runs across SKILL.md SHA-256 hashes
+agent-otel session <id_prefix>                     # show turn-by-turn tokens, cache hits, and compactions
+agent-otel sync --backfill 14d                     # ship Antigravity transcripts and backfill Claude history
 ```
 
-## Optional local config overrides
+> [!NOTE]
+> Prompt text, assistant responses, thinking, and tool parameters are stripped and never written to disk.
 
-`receiver.mjs` and the Python tools (`agent-otel`, `skill-hook.py`, `ship-antigravity.py`) read `~/.config/agent-telemetry/config.json` on top of the bundled `config.json` defaults when present (and `AGENT_TELEMETRY_URL` overrides the receiver URL per process). Use it to change the port, output path, or forward specific projects to a separate OTLP receiver:
+## Override config locally
+
+Create `~/.config/agent-telemetry/config.json` to override defaults from `config.json` across both Node and Python tools.
+
+Example `~/.config/agent-telemetry/config.json` for per-project forwarding
 
 ```json
 {
@@ -124,16 +116,25 @@ agent-otel sync --backfill 14d
 }
 ```
 
-## Architecture
+> [!NOTE]
+> Set `AGENT_TELEMETRY_URL` to override the receiver URL for a single command.
 
-- **Receiver (`receiver.mjs`, `127.0.0.1:4320`):** Accepts `POST /v1/logs` (OTLP/HTTP JSON, gzip supported) and `POST /v1/skill-event`, appending normalized JSONL lines to `~/.local/share/agent-telemetry/events.jsonl`.
-- **Skill hook (`skill-hook.py`):** `PostToolUse` hook matched on `Skill|Read`. Exits immediately without network calls on non-skill reads; for skill files, computes an 8-char SHA-256 fingerprint and byte/line count and POSTs to `:4320/v1/skill-event`.
-- **Antigravity shipper (`ship-antigravity.py`):** Tails Antigravity transcript logs (`~/.gemini/antigravity*/brain/`) by `(inode, byte_offset)` and exports token counts and tool/skill summaries as OTLP/HTTP JSON.
-- **Query CLI (`agent-otel`):** Lazily indexes `events.jsonl` into `~/.local/share/agent-telemetry/telemetry.sqlite` (WAL mode, `flock`-serialized).
+## Files and tests
 
-## Tests
+Zero external dependencies: Node 20+ stdlib for the receiver and Python 3.9+ stdlib for CLI and hooks.
 
-```sh
-node --test receiver.test.mjs
-python3 -m unittest discover -s . -p 'test_*.py' -v
+| File | Purpose |
+| --- | --- |
+| `receiver.mjs` | HTTP OTLP and skill-event receiver on 127.0.0.1:4320 |
+| `agent-otel` | SQLite indexer and CLI for status, skills, compare, session, sync |
+| `skill-hook.py` | PostToolUse hook that fingerprints skill file reads |
+| `ship-antigravity.py` | Incremental Antigravity transcript-to-OTLP shipper |
+| `install.sh` | Installs launchd plist (`com.user.agent-telemetry.plist`) and CLI link |
+| `config.json` | Default port, output path, and forwarding settings |
+
+```bash
+node --test receiver.test.mjs                         # run receiver normalization and HTTP tests
+python3 -m unittest discover -s . -p 'test_*.py' -v   # run CLI, hook, and shipper unit tests
 ```
+
+<!-- Built by noslop from README.noslop.json. Edit the plan, then run: readme build README.noslop.json -->
