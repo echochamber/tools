@@ -1,0 +1,101 @@
+{
+  "type": "readme",
+  "name": "tools",
+  "what": "Standalone macOS and developer utilities packaged as self-contained folders with downloadable GitHub Release zips.",
+  "for": "Read this to browse published tools, inspect their source, or download the latest zip archive.",
+  "elsewhere": [
+    {
+      "if": "You want a pre-packaged archive instead of cloning",
+      "go": "download a zip from [Releases](https://github.com/echochamber/tools/releases)."
+    },
+    {
+      "if": "You want install steps for one published tool",
+      "go": "open [agent-telemetry](https://github.com/echochamber/tools/tree/main/agent-telemetry) or [shrink-video](https://github.com/echochamber/tools/tree/main/shrink-video)."
+    }
+  ],
+  "visitors": [
+    {
+      "who": "a macOS user looking for a zip download of shrink-video",
+      "stays": true
+    },
+    {
+      "who": "a developer browsing standalone scripts published by echochamber",
+      "stays": true
+    },
+    {
+      "who": "someone already inside agent-telemetry looking for Claude Code hook JSON",
+      "stays": false
+    }
+  ],
+  "questions": [
+    {
+      "q": "Where do you download a packaged zip of a tool?",
+      "a": "GitHub Releases (or the Download column links in the Available tools table)"
+    },
+    {
+      "q": "Where is each tool's license stored?",
+      "a": "Inside each tool's own folder as a LICENSE file"
+    },
+    {
+      "q": "What builds the zip archives when a tool changes?",
+      "a": "The GitHub Actions workflow in .github/workflows/release.yml"
+    }
+  ],
+  "sections": [
+    {
+      "id": "tools",
+      "heading": "Available tools",
+      "lead": "Each tool folder contains its own source, README, and LICENSE file.",
+      "blocks": [
+        {
+          "type": "table",
+          "columns": [
+            "Tool",
+            "Description",
+            "Download"
+          ],
+          "rows": [
+            [
+              "[agent-telemetry](https://github.com/echochamber/tools/tree/main/agent-telemetry)",
+              "Local OTLP receiver and SQLite CLI for agent token and skill costs.",
+              "[agent-telemetry.zip](https://github.com/echochamber/tools/releases/download/agent-telemetry-latest/agent-telemetry.zip)"
+            ],
+            [
+              "[shrink-video](https://github.com/echochamber/tools/tree/main/shrink-video)",
+              "Shrinks new macOS screen recordings into smaller H.264 MP4s automatically.",
+              "[shrink-video.zip](https://github.com/echochamber/tools/releases/download/shrink-video-latest/shrink-video.zip)"
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "id": "releases",
+      "heading": "How releases work",
+      "lead": "Pushes to main package changed tool folders into rolling GitHub Releases.",
+      "blocks": [
+        {
+          "type": "steps",
+          "items": [
+            {
+              "do": "Pick a tool",
+              "detail": "Open the tool folder to read its README or grab its zip from Releases."
+            },
+            {
+              "do": "Run its installer",
+              "detail": "Unzip the archive and follow the install commands in that tool's README."
+            },
+            {
+              "do": "Check its license",
+              "detail": "Each tool folder carries its own `LICENSE` file."
+            }
+          ]
+        },
+        {
+          "type": "note",
+          "text": "The workflow in `.github/workflows/release.yml` updates each changed tool's `<tool>-latest` release on push to `main`."
+        }
+      ]
+    }
+  ]
+}

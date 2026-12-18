@@ -70,7 +70,7 @@ jobs:
             notes_path="/tmp/${tool}-notes.md"
 
             rm -f "$zip_path" "$notes_path"
-            zip -r "$zip_path" "$tool" -x "*/.DS_Store" "*/__pycache__/*" "*.pyc"
+            zip -r "$zip_path" "$tool" -x "*/.DS_Store" "*/__pycache__/*" "*.pyc" "*/README.noslop.json"
             sha256=$(sha256sum "$zip_path" | awk '{print $1}')
 
             cat > "$notes_path" <<EOF
