@@ -1,0 +1,10 @@
+{
+  "host": "127.0.0.1",
+  "port": 4320,
+  "output": "~/.local/share/agent-telemetry/events.jsonl",
+  "forward_projects": [],
+  "forward_endpoint": "",
+  "store_forwarded": false,
+  "project_attribute": "project",
+  "max_body_bytes": 8388608
+}

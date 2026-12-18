@@ -1,0 +1,1021 @@
+#!/usr/bin/env python3
+"""agent-otel: Cross-harness OpenTelemetry & skill-attribution CLI (Claude Code, Antigravity, Codex).
+
+Lazily indexes ~/.local/share/agent-telemetry/events.jsonl into a WAL-mode SQLite
+database (telemetry.sqlite) using flock serialization and byte-offset tailing.
+
+Subcommands:
+  agent-otel status
+  agent-otel skills [--since 30d] [--harness ...] [--by-harness] [--files] [--project ...]
+  agent-otel compare --skill <name> [--before DATE --after DATE | --by-version] [--harness ...] [--project ...]
+  agent-otel session <id_prefix>
+  agent-otel sync [--backfill 14d] [--include-claude] [--direct]
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import sqlite3
+import statistics
+import sys
+import time
+import urllib.request
+from collections import defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+# Ensure sibling modules resolve even when invoked via symlink in ~/.local/bin
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from common import (  # noqa: E402
+    DEFAULT_AGY_STATE_PATH,
+    DEFAULT_DB_PATH,
+    DEFAULT_EVENTS_PATH,
+    DEFAULT_RECEIVER_URL,
+    detect_project,
+    extract_skill_event,
+    parse_date,
+    parse_since,
+    read_complete_lines,
+)
+
+SCHEMA_VERSION = 1
+CLAUDE_PROJECTS = Path.home() / ".claude" / "projects"
+IDLE_GAP_SECONDS = 300.0  # 5-minute prompt cache TTL threshold
+
+
+def cache_hit_ratio(cache_read: int, cache_write: int, input_tokens: int) -> float | None:
+    denom = cache_read + cache_write + input_tokens
+    return (cache_read / denom) if denom > 0 else None
+
+
+def is_inferred_compaction(source: str, ctx_size: int, prev_ctx: int | None) -> bool:
+    return source != "claude" and prev_ctx is not None and prev_ctx > 20_000 and ctx_size < prev_ctx * 0.6
+
+
+def is_subagent_turn(row: sqlite3.Row) -> bool:
+    return row["agent_id"] is not None or bool(row["query_source"] and "subagent" in row["query_source"].lower())
+
+
+def iso_to_ts(val: Any) -> float:
+    if isinstance(val, (int, float)):
+        return float(val)
+    if isinstance(val, str):
+        try:
+            return datetime.fromisoformat(val.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            pass
+    return time.time()
+
+
+def fmt_int(n: int | float | None) -> str:
+    if n is None:
+        return "-"
+    n = int(round(n))
+    if abs(n) >= 1_000_000:
+        return f"{n / 1_000_000:.2f}M"
+    if abs(n) >= 10_000:
+        return f"{n / 1_000:.1f}k"
+    return f"{n:,}"
+
+
+def fmt_usd(v: float | None) -> str:
+    if v is None or v == 0:
+        return "-"
+    return f"${v:.3f}" if v < 1 else f"${v:.2f}"
+
+
+def fmt_pct(v: float | None) -> str:
+    if v is None:
+        return "-"
+    return f"{v * 100:.0f}%"
+
+
+def fmt_ts_short(ts: float | None) -> str:
+    if not ts:
+        return "-"
+    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
+
+
+def open_db(db_path: Path = DEFAULT_DB_PATH) -> sqlite3.Connection:
+    db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    conn = sqlite3.connect(str(db_path), timeout=15.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA busy_timeout=10000")
+    ensure_schema(conn)
+    return conn
+
+
+def ensure_schema(conn: sqlite3.Connection) -> None:
+    cur = conn.execute("PRAGMA user_version").fetchone()[0]
+    if cur == SCHEMA_VERSION:
+        return
+    conn.executescript(
+        f"""
+        DROP TABLE IF EXISTS meta;
+        DROP TABLE IF EXISTS api_requests;
+        DROP TABLE IF EXISTS skill_events;
+        DROP TABLE IF EXISTS tool_results;
+
+        CREATE TABLE meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+
+        CREATE TABLE api_requests (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts REAL NOT NULL,
+            ts_iso TEXT NOT NULL,
+            source TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            request_id TEXT,
+            prompt_id TEXT,
+            model TEXT,
+            effort TEXT,
+            query_source TEXT,
+            agent_id TEXT,
+            parent_agent_id TEXT,
+            project TEXT,
+            input_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_write_5m INTEGER NOT NULL DEFAULT 0,
+            cache_write_1h INTEGER NOT NULL DEFAULT 0,
+            cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+            output_tokens INTEGER NOT NULL DEFAULT 0,
+            reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+            cost_usd REAL,
+            seconds REAL,
+            ttft_ms REAL,
+            is_compaction INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE UNIQUE INDEX idx_api_dedupe
+            ON api_requests(source, session_id, request_id)
+            WHERE request_id IS NOT NULL;
+        CREATE INDEX idx_api_sess_ts ON api_requests(source, session_id, ts);
+        CREATE INDEX idx_api_ts ON api_requests(ts DESC);
+
+        CREATE TABLE skill_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts REAL NOT NULL,
+            ts_iso TEXT NOT NULL,
+            source TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            skill_name TEXT NOT NULL,
+            rel_path TEXT NOT NULL,
+            tool_name TEXT,
+            file_sha256 TEXT,
+            file_bytes INTEGER,
+            file_lines INTEGER,
+            project TEXT,
+            UNIQUE(source, session_id, ts_iso, skill_name, rel_path)
+        );
+        CREATE INDEX idx_skill_sess_ts ON skill_events(source, session_id, ts);
+        CREATE INDEX idx_skill_name ON skill_events(skill_name, ts DESC);
+
+        CREATE TABLE tool_results (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts REAL NOT NULL,
+            ts_iso TEXT NOT NULL,
+            source TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            prompt_id TEXT,
+            tool_name TEXT,
+            success INTEGER,
+            duration_ms REAL,
+            result_size_bytes INTEGER,
+            decision TEXT,
+            decision_source TEXT,
+            project TEXT
+        );
+        CREATE INDEX idx_tool_sess_ts ON tool_results(source, session_id, ts);
+
+        PRAGMA user_version = {SCHEMA_VERSION};
+        """
+    )
+    conn.commit()
+
+
+def _get_meta(conn: sqlite3.Connection, key: str, default: str = "0") -> str:
+    row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+    return row["value"] if row else default
+
+
+def _set_meta(conn: sqlite3.Connection, key: str, value: str) -> None:
+    conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (key, value))
+
+
+def ingest_events(
+    conn: sqlite3.Connection,
+    events_path: Path = DEFAULT_EVENTS_PATH,
+) -> int:
+    """Incrementally tail events.jsonl into SQLite, serialized with flock."""
+    if not events_path.is_file():
+        return 0
+    lock_path = events_path.with_suffix(".index.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    inserted = 0
+
+    with open(lock_path, "a") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            prev_ino = int(_get_meta(conn, "events_inode", "0"))
+            prev_off = int(_get_meta(conn, "events_offset", "0"))
+            read_res = read_complete_lines(events_path, prev_ino, prev_off)
+            if read_res is None:
+                return 0
+            lines, cur_ino, new_offset = read_res
+
+            for raw in lines:
+                raw = raw.strip()
+                if not raw:
+                    continue
+                try:
+                    ev = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(ev, dict):
+                    continue
+                kind = ev.get("kind")
+                ts_iso = str(ev.get("ts") or "")
+                ts = iso_to_ts(ts_iso)
+                source = str(ev.get("source") or "unknown")
+                session_id = str(ev.get("session") or "")
+                if not session_id:
+                    continue
+
+                if kind == "api_request":
+                    toks = ev.get("tokens") or {}
+                    qs = ev.get("query_source")
+                    is_comp = 1 if qs == "compact" else 0
+                    cur = conn.execute(
+                        """
+                        INSERT OR IGNORE INTO api_requests (
+                            ts, ts_iso, source, session_id, request_id, prompt_id,
+                            model, effort, query_source, agent_id, parent_agent_id, project,
+                            input_tokens, cache_write_tokens, cache_write_5m, cache_write_1h,
+                            cache_read_tokens, output_tokens, reasoning_tokens,
+                            cost_usd, seconds, ttft_ms, is_compaction
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            ts,
+                            ts_iso,
+                            source,
+                            session_id,
+                            ev.get("request_id"),
+                            ev.get("prompt_id"),
+                            ev.get("model"),
+                            ev.get("effort"),
+                            qs,
+                            ev.get("agent_id"),
+                            ev.get("parent_agent_id"),
+                            ev.get("project"),
+                            int(toks.get("input") or 0),
+                            int(toks.get("cache_write") or 0),
+                            int(toks.get("cache_write_5m") or 0),
+                            int(toks.get("cache_write_1h") or 0),
+                            int(toks.get("cache_read") or 0),
+                            int(toks.get("output") or 0),
+                            int(toks.get("reasoning") or 0),
+                            ev.get("cost_usd"),
+                            ev.get("seconds"),
+                            ev.get("ttft_ms"),
+                            is_comp,
+                        ),
+                    )
+                    inserted += cur.rowcount
+                elif kind == "skill_event":
+                    skill_name = ev.get("skill")
+                    if not skill_name:
+                        continue
+                    cur = conn.execute(
+                        """
+                        INSERT OR IGNORE INTO skill_events (
+                            ts, ts_iso, source, session_id, skill_name, rel_path,
+                            tool_name, file_sha256, file_bytes, file_lines, project
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            ts,
+                            ts_iso,
+                            source,
+                            session_id,
+                            str(skill_name),
+                            str(ev.get("rel_path") or "SKILL.md"),
+                            ev.get("tool_name"),
+                            ev.get("file_sha256"),
+                            ev.get("file_bytes"),
+                            ev.get("file_lines"),
+                            ev.get("project"),
+                        ),
+                    )
+                    inserted += cur.rowcount
+                elif kind == "tool_result":
+                    succ = ev.get("success")
+                    succ_int = None if succ is None else (1 if succ else 0)
+                    cur = conn.execute(
+                        """
+                        INSERT INTO tool_results (
+                            ts, ts_iso, source, session_id, prompt_id, tool_name,
+                            success, duration_ms, result_size_bytes,
+                            decision, decision_source, project
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            ts,
+                            ts_iso,
+                            source,
+                            session_id,
+                            ev.get("prompt_id"),
+                            ev.get("tool_name"),
+                            succ_int,
+                            ev.get("duration_ms"),
+                            ev.get("result_size_bytes"),
+                            ev.get("decision"),
+                            ev.get("decision_source"),
+                            ev.get("project"),
+                        ),
+                    )
+                    inserted += cur.rowcount
+
+            _set_meta(conn, "events_inode", str(cur_ino))
+            _set_meta(conn, "events_offset", str(new_offset))
+            conn.commit()
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+    return inserted
+
+
+def build_skill_windows(
+    conn: sqlite3.Connection,
+    since_ts: float | None = None,
+    harness: str | None = None,
+    project: str | None = None,
+) -> list[dict[str, Any]]:
+    """Correlate api_requests, skill_events, and tool_results into per-(session, skill) run records."""
+    where_se = []
+    params_se: list[Any] = []
+    if since_ts is not None:
+        where_se.append("ts >= ?")
+        params_se.append(since_ts)
+    if harness:
+        where_se.append("source = ?")
+        params_se.append(harness)
+
+    sql_se = "SELECT * FROM skill_events"
+    if where_se:
+        sql_se += " WHERE " + " AND ".join(where_se)
+    sql_se += " ORDER BY source, session_id, ts ASC"
+    se_rows = conn.execute(sql_se, params_se).fetchall()
+    if not se_rows:
+        return []
+
+    by_session_se: dict[tuple[str, str], list[sqlite3.Row]] = defaultdict(list)
+    for r in se_rows:
+        by_session_se[(r["source"], r["session_id"])].append(r)
+
+    runs: list[dict[str, Any]] = []
+
+    for (src, sid), events in by_session_se.items():
+        api_rows = conn.execute(
+            "SELECT * FROM api_requests WHERE source = ? AND session_id = ? ORDER BY ts ASC, id ASC",
+            (src, sid),
+        ).fetchall()
+
+        # Resolve session-level project from any event that has it
+        sess_project = next((e["project"] for e in events if e["project"]), None) or next(
+            (a["project"] for a in api_rows if a["project"]), None
+        )
+        if project and sess_project != project:
+            continue
+
+        distinct_skills = list(dict.fromkeys(e["skill_name"] for e in events))
+        solo_skill = len(distinct_skills) == 1
+
+        # Build skill activation timeline (each distinct skill switch opens a window)
+        # Note: reading a sub-file of the currently active skill stays in the same skill window.
+        activations: list[tuple[float, str]] = []
+        files_by_skill: dict[str, set[str]] = defaultdict(set)
+        sha_by_skill: dict[str, str] = {}
+        first_ts_by_skill: dict[str, float] = {}
+
+        for e in events:
+            sname = e["skill_name"]
+            files_by_skill[sname].add(e["rel_path"])
+            if sname not in first_ts_by_skill:
+                first_ts_by_skill[sname] = e["ts"]
+            if e["file_sha256"] and (sname not in sha_by_skill or e["rel_path"] == "SKILL.md"):
+                sha_by_skill[sname] = e["file_sha256"]
+            if not activations or activations[-1][1] != sname:
+                activations.append((e["ts"], sname))
+
+        acc: dict[str, dict[str, Any]] = {}
+        for sname in distinct_skills:
+            acc[sname] = {
+                "source": src,
+                "session_id": sid,
+                "skill": sname,
+                "project": sess_project,
+                "solo_skill": solo_skill,
+                "first_ts": first_ts_by_skill[sname],
+                "version": sha_by_skill.get(sname) or "unknown",
+                "files": sorted(files_by_skill[sname]),
+                "turns": 0,
+                "input_tokens": 0,
+                "cache_write_tokens": 0,
+                "cache_read_tokens": 0,
+                "output_tokens": 0,
+                "cost_usd": 0.0,
+                "has_cost": False,
+                "compactions": 0,
+                "idle_gap_busts": 0,
+                "subagent_turns": 0,
+            }
+
+        def active_skill_at(t: float) -> str | None:
+            # Allow 2s tolerance so the turn invoking read_file(SKILL.md) matches its own timestamp
+            chosen = None
+            for act_ts, sname in activations:
+                if act_ts <= t + 2.0:
+                    chosen = sname
+                else:
+                    break
+            return chosen
+
+        prev_ts: float | None = None
+        prev_ctx: int | None = None
+        for a in api_rows:
+            t = a["ts"]
+            gap = (t - prev_ts) if prev_ts is not None else 0.0
+            prev_ts = t
+
+            ctx_size = a["input_tokens"] + a["cache_read_tokens"]
+            inferred_compact = is_inferred_compaction(src, ctx_size, prev_ctx)
+            prev_ctx = ctx_size
+
+            sname = active_skill_at(t)
+            if not sname:
+                continue
+            bucket = acc[sname]
+            bucket["turns"] += 1
+            bucket["input_tokens"] += a["input_tokens"]
+            bucket["cache_write_tokens"] += a["cache_write_tokens"]
+            bucket["cache_read_tokens"] += a["cache_read_tokens"]
+            bucket["output_tokens"] += a["output_tokens"]
+            if a["cost_usd"] is not None:
+                bucket["cost_usd"] += float(a["cost_usd"])
+                bucket["has_cost"] = True
+            if a["is_compaction"] or inferred_compact:
+                bucket["compactions"] += 1
+            if gap >= IDLE_GAP_SECONDS and a["cache_write_tokens"] > 0:
+                bucket["idle_gap_busts"] += 1
+            if is_subagent_turn(a):
+                bucket["subagent_turns"] += 1
+
+        for bucket in acc.values():
+            bucket["cache_hit_ratio"] = cache_hit_ratio(
+                bucket["cache_read_tokens"], bucket["cache_write_tokens"], bucket["input_tokens"]
+            )
+            runs.append(bucket)
+
+    return runs
+
+
+def backfill_claude_transcripts(
+    events_path: Path = DEFAULT_EVENTS_PATH,
+    since_ts: float | None = None,
+    projects_dir: Path = CLAUDE_PROJECTS,
+    conn: sqlite3.Connection | None = None,
+) -> dict[str, int]:
+    """Read-only backfill of recent Claude Code JSONL transcripts into events.jsonl.
+
+    Never follows symlinks under ~/.claude/projects/ to avoid escaping into linked directories.
+    Deduplicates streaming assistant chunks per requestId (keeping the final usage chunk) and,
+    when conn is provided, skips already-indexed requests and sessions with existing skill events.
+    """
+    stats = {"files_scanned": 0, "api_requests": 0, "skill_events": 0}
+    if not projects_dir.is_dir():
+        return stats
+
+    existing_reqs: set[tuple[str, str]] = set()
+    existing_skill_sessions: set[str] = set()
+    if conn is not None:
+        existing_reqs = {
+            (r["session_id"], r["request_id"])
+            for r in conn.execute(
+                "SELECT session_id, request_id FROM api_requests WHERE source = 'claude' AND request_id IS NOT NULL"
+            )
+        }
+        existing_skill_sessions = {
+            r["session_id"]
+            for r in conn.execute("SELECT DISTINCT session_id FROM skill_events WHERE source = 'claude'")
+        }
+
+    out_lines: list[str] = []
+    for proj_entry in projects_dir.iterdir():
+        if proj_entry.is_symlink() or not proj_entry.is_dir():
+            continue
+        for jf in proj_entry.iterdir():
+            if jf.is_symlink() or jf.suffix != ".jsonl":
+                continue
+            try:
+                st = jf.stat()
+            except OSError:
+                continue
+            if since_ts is not None and st.st_mtime < since_ts:
+                continue
+            stats["files_scanned"] += 1
+            session_id = jf.stem
+            sess_project: str | None = None
+            skip_skills = session_id in existing_skill_sessions
+            file_api_by_req: dict[str, dict[str, Any]] = {}
+            file_skill_events: list[dict[str, Any]] = []
+
+            try:
+                with open(jf, "r", encoding="utf-8", errors="replace") as fh:
+                    for raw in fh:
+                        raw = raw.strip()
+                        if not raw:
+                            continue
+                        try:
+                            obj = json.loads(raw)
+                        except ValueError:
+                            continue
+                        if not isinstance(obj, dict):
+                            continue
+                        if sess_project is None and obj.get("cwd"):
+                            sess_project = detect_project(str(obj.get("cwd")))
+
+                        ts = obj.get("timestamp")
+                        if not ts:
+                            continue
+                        msg = obj.get("message")
+                        if obj.get("type") != "assistant" or not isinstance(msg, dict):
+                            continue
+
+                        usage = msg.get("usage")
+                        req_id = obj.get("requestId") or msg.get("id")
+                        if isinstance(usage, dict) and req_id:
+                            req_id_str = str(req_id)
+                            if (session_id, req_id_str) not in existing_reqs:
+                                inp = int(usage.get("input_tokens") or 0)
+                                cw = int(usage.get("cache_creation_input_tokens") or 0)
+                                cr = int(usage.get("cache_read_input_tokens") or 0)
+                                out = int(usage.get("output_tokens") or 0)
+                                if inp or cw or cr or out:
+                                    # Keep the last streaming chunk per requestId (holds final output_tokens).
+                                    file_api_by_req[req_id_str] = {
+                                        "ts": ts,
+                                        "source": "claude",
+                                        "kind": "api_request",
+                                        "session": session_id,
+                                        "model": msg.get("model"),
+                                        "effort": None,
+                                        "query_source": "backfill",
+                                        "agent_id": obj.get("agentId"),
+                                        "parent_agent_id": None,
+                                        "request_id": req_id_str,
+                                        "prompt_id": None,
+                                        "project": sess_project,
+                                        "tokens": {
+                                            "input": inp,
+                                            "cache_write": cw,
+                                            "cache_read": cr,
+                                            "output": out,
+                                        },
+                                        "cost_usd": None,
+                                        "seconds": None,
+                                        "ttft_ms": None,
+                                    }
+
+                        if not skip_skills:
+                            content = msg.get("content")
+                            if isinstance(content, list):
+                                for block in content:
+                                    if not isinstance(block, dict) or block.get("type") != "tool_use":
+                                        continue
+                                    tname = str(block.get("name") or "")
+                                    tinp = block.get("input") or {}
+                                    if not isinstance(tinp, dict):
+                                        continue
+                                    ev = extract_skill_event(
+                                        tname,
+                                        tinp,
+                                        session_id=session_id,
+                                        source="claude",
+                                        ts=ts,
+                                        cwd=obj.get("cwd"),
+                                        project=sess_project,
+                                        include_kind=True,
+                                    )
+                                    if ev is not None:
+                                        file_skill_events.append(ev)
+            except OSError:
+                continue
+
+            for ev in file_api_by_req.values():
+                existing_reqs.add((session_id, ev["request_id"]))
+                out_lines.append(json.dumps(ev))
+                stats["api_requests"] += 1
+            for ev in file_skill_events:
+                out_lines.append(json.dumps(ev))
+                stats["skill_events"] += 1
+            if file_skill_events:
+                existing_skill_sessions.add(session_id)
+
+    if out_lines:
+        events_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with open(events_path, "a", encoding="utf-8") as ef:
+            ef.write("\n".join(out_lines) + "\n")
+
+    return stats
+
+
+def cmd_status(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
+    url = args.receiver_url.rstrip("/") + "/health"
+    health = None
+    try:
+        with urllib.request.urlopen(url, timeout=1.0) as resp:
+            health = json.loads(resp.read().decode("utf-8"))
+    except Exception as e:
+        health = {"ok": False, "error": str(e)}
+
+    print(f"Receiver ({url}): {'OK' if health.get('ok') else 'OFFLINE'}")
+    if health.get("ok"):
+        print(
+            f"  requests={health.get('requests', 0)} written={health.get('written', 0)} "
+            f"api={health.get('api_requests', 0)} tools={health.get('tool_results', 0)} "
+            f"skills={health.get('skill_events', 0)} forwarded={health.get('forwarded', 0)} "
+            f"dropped={health.get('dropped', 0)}"
+        )
+    else:
+        print(f"  detail: {health.get('error')}")
+
+    print(f"\nDatabase: {args.db}")
+    rows = conn.execute(
+        """
+        SELECT source, COUNT(*) AS reqs, COUNT(DISTINCT session_id) AS sessions,
+               SUM(input_tokens) AS inp, SUM(cache_write_tokens) AS cw,
+               SUM(cache_read_tokens) AS cr, SUM(output_tokens) AS out,
+               SUM(COALESCE(cost_usd, 0)) AS cost, MAX(ts) AS last_ts
+        FROM api_requests
+        GROUP BY source
+        ORDER BY reqs DESC
+        """
+    ).fetchall()
+    skill_counts = dict(
+        conn.execute("SELECT source, COUNT(*) FROM skill_events GROUP BY source").fetchall()
+    )
+    if not rows and not skill_counts:
+        print("  (no telemetry indexed yet; run `agent-otel sync --backfill 14d` to import recent transcripts)")
+        return 0
+
+    print(
+        f"  {'HARNESS':<12} {'SESS':>5} {'REQS':>6} {'SKILLS':>6} {'INPUT':>8} {'C_WRITE':>8} {'C_READ':>9} {'OUTPUT':>8} {'COST':>8} {'LAST SEEN':>16}"
+    )
+    for r in rows:
+        src = r["source"]
+        print(
+            f"  {src:<12} {r['sessions']:>5} {r['reqs']:>6} {skill_counts.get(src, 0):>6} "
+            f"{fmt_int(r['inp']):>8} {fmt_int(r['cw']):>8} {fmt_int(r['cr']):>9} "
+            f"{fmt_int(r['out']):>8} {fmt_usd(r['cost']):>8} {fmt_ts_short(r['last_ts']):>16}"
+        )
+    return 0
+
+
+def cmd_skills(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
+    since_ts = parse_since(args.since)
+    runs = build_skill_windows(conn, since_ts=since_ts, harness=args.harness, project=args.project)
+    if not runs:
+        print("No skill-attributed telemetry found for the selected filter.")
+        return 0
+
+    groups: dict[tuple[str, ...], list[dict[str, Any]]] = defaultdict(list)
+    for r in runs:
+        key = (r["skill"], r["source"]) if args.by_harness else (r["skill"],)
+        groups[key].append(r)
+
+    summary = []
+    for key, items in groups.items():
+        tot_inp = sum(x["input_tokens"] for x in items)
+        tot_cw = sum(x["cache_write_tokens"] for x in items)
+        tot_cr = sum(x["cache_read_tokens"] for x in items)
+        tot_out = sum(x["output_tokens"] for x in items)
+        tot_turns = sum(x["turns"] for x in items)
+        tot_cost = sum(x["cost_usd"] for x in items if x["has_cost"])
+        has_cost = any(x["has_cost"] for x in items)
+        hit = cache_hit_ratio(tot_cr, tot_cw, tot_inp)
+        solo = sum(1 for x in items if x["solo_skill"])
+        compacts = sum(x["compactions"] for x in items)
+        summary.append(
+            {
+                "key": key,
+                "runs": len(items),
+                "solo": solo,
+                "turns": tot_turns,
+                "avg_turns": tot_turns / len(items),
+                "inp": tot_inp,
+                "cw": tot_cw,
+                "cr": tot_cr,
+                "out": tot_out,
+                "total": tot_inp + tot_cw + tot_cr + tot_out,
+                "hit": hit,
+                "cost": tot_cost if has_cost else None,
+                "compacts": compacts,
+                "items": items,
+            }
+        )
+
+    summary.sort(key=lambda x: x["total"], reverse=True)
+    if args.limit:
+        summary = summary[: args.limit]
+
+    col2_hdr = f"{'HARNESS':<11} {'RUNS':>4}" if args.by_harness else f"{'RUNS':>4} {'SOLO':>4}"
+    print(
+        f"{'SKILL':<24} {col2_hdr} {'TURNS':>5} {'AVG':>4} {'INPUT':>8} {'C_WRITE':>8} {'C_READ':>9} {'OUTPUT':>8} {'HIT':>4} {'COST':>7} {'CMP':>3}"
+    )
+
+    for s in summary:
+        skill_name = s["key"][0]
+        col2_val = f"{s['key'][1]:<11} {s['runs']:>4}" if args.by_harness else f"{s['runs']:>4} {s['solo']:>4}"
+        print(
+            f"{skill_name[:24]:<24} {col2_val} {s['turns']:>5} {s['avg_turns']:>4.1f} "
+            f"{fmt_int(s['inp']):>8} {fmt_int(s['cw']):>8} {fmt_int(s['cr']):>9} {fmt_int(s['out']):>8} "
+            f"{fmt_pct(s['hit']):>4} {fmt_usd(s['cost']):>7} {s['compacts']:>3}"
+        )
+
+        if args.files:
+            # Progressive-disclosure reach rate per file for this skill
+            file_runs: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            for it in s["items"]:
+                for fp in it["files"]:
+                    file_runs[fp].append(it)
+            for fp, f_items in sorted(file_runs.items(), key=lambda kv: -len(kv[1])):
+                reach = len(f_items) / s["runs"]
+                avg_t = sum(x["turns"] for x in f_items) / len(f_items)
+                print(f"    -> {fp:<36} reach={reach * 100:>4.0f}% ({len(f_items)}/{s['runs']})  avg_turns={avg_t:.1f}")
+
+    return 0
+
+
+def _summarize_bucket(label: str, items: list[dict[str, Any]]) -> dict[str, Any]:
+    turns_list = [x["turns"] for x in items]
+    inp_list = [x["input_tokens"] for x in items]
+    cw_list = [x["cache_write_tokens"] for x in items]
+    cr_list = [x["cache_read_tokens"] for x in items]
+    out_list = [x["output_tokens"] for x in items]
+    cost_list = [x["cost_usd"] for x in items if x["has_cost"]]
+    hit = cache_hit_ratio(sum(cr_list), sum(cw_list), sum(inp_list))
+    file_counts: dict[str, int] = defaultdict(int)
+    for x in items:
+        for f in x["files"]:
+            file_counts[f] += 1
+    return {
+        "label": label,
+        "runs": len(items),
+        "med_turns": statistics.median(turns_list) if turns_list else 0,
+        "avg_turns": statistics.mean(turns_list) if turns_list else 0,
+        "avg_inp": statistics.mean(inp_list) if inp_list else 0,
+        "avg_cw": statistics.mean(cw_list) if cw_list else 0,
+        "avg_cr": statistics.mean(cr_list) if cr_list else 0,
+        "avg_out": statistics.mean(out_list) if out_list else 0,
+        "hit": hit,
+        "avg_cost": statistics.mean(cost_list) if cost_list else None,
+        "busts": sum(x["idle_gap_busts"] for x in items),
+        "compacts": sum(x["compactions"] for x in items),
+        "files": {k: f"{v}/{len(items)}" for k, v in sorted(file_counts.items(), key=lambda kv: -kv[1])},
+    }
+
+
+def cmd_compare(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
+    runs = [
+        r
+        for r in build_skill_windows(conn, harness=args.harness, project=args.project)
+        if r["skill"] == args.skill
+    ]
+    if not runs:
+        print(f"No runs found for skill '{args.skill}'.")
+        return 0
+
+    buckets: list[dict[str, Any]] = []
+    if args.by_version:
+        by_ver: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for r in runs:
+            by_ver[r["version"]].append(r)
+        for ver, items in sorted(by_ver.items(), key=lambda kv: min(x["first_ts"] for x in kv[1])):
+            first = fmt_ts_short(min(x["first_ts"] for x in items))
+            buckets.append(_summarize_bucket(f"{ver} (first {first})", items))
+    else:
+        before_ts = parse_date(args.before) if args.before else None
+        after_ts = parse_date(args.after) if args.after else before_ts
+        if before_ts is None:
+            print("Provide --by-version or --before YYYY-MM-DD [--after YYYY-MM-DD].", file=sys.stderr)
+            return 2
+        before_items = [r for r in runs if r["first_ts"] < before_ts]
+        after_items = [r for r in runs if r["first_ts"] >= after_ts]
+        if before_items:
+            buckets.append(_summarize_bucket(f"before {args.before}", before_items))
+        if after_items:
+            buckets.append(_summarize_bucket(f"after {args.after or args.before}", after_items))
+
+    if not buckets:
+        print("No runs matched the comparison buckets.")
+        return 0
+
+    print(f"Skill comparison: {args.skill}")
+    print(
+        f"{'BUCKET':<30} {'RUNS':>4} {'MED_T':>5} {'AVG_T':>5} {'INPUT':>8} {'C_WRITE':>8} {'C_READ':>9} {'OUTPUT':>8} {'HIT':>4} {'COST':>7} {'BUST':>4} {'CMP':>3}"
+    )
+    for b in buckets:
+        print(
+            f"{b['label'][:30]:<30} {b['runs']:>4} {b['med_turns']:>5.1f} {b['avg_turns']:>5.1f} "
+            f"{fmt_int(b['avg_inp']):>8} {fmt_int(b['avg_cw']):>8} {fmt_int(b['avg_cr']):>9} "
+            f"{fmt_int(b['avg_out']):>8} {fmt_pct(b['hit']):>4} {fmt_usd(b['avg_cost']):>7} "
+            f"{b['busts']:>4} {b['compacts']:>3}"
+        )
+        if b["files"]:
+            files_str = ", ".join(f"{k} ({v})" for k, v in b["files"].items())
+            print(f"    files: {files_str}")
+    return 0
+
+
+def cmd_session(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
+    prefix = args.session_prefix
+    escaped = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+    matches = conn.execute(
+        "SELECT DISTINCT source, session_id FROM api_requests WHERE session_id LIKE ? ESCAPE '\\' "
+        "UNION SELECT DISTINCT source, session_id FROM skill_events WHERE session_id LIKE ? ESCAPE '\\' LIMIT 10",
+        (escaped, escaped),
+    ).fetchall()
+    if not matches:
+        print(f"No session matching '{prefix}'.")
+        return 1
+    if len(matches) > 1:
+        print(f"Ambiguous prefix '{prefix}':")
+        for m in matches:
+            print(f"  [{m['source']}] {m['session_id']}")
+        return 1
+
+    src, sid = matches[0]["source"], matches[0]["session_id"]
+    api_rows = conn.execute(
+        "SELECT * FROM api_requests WHERE source = ? AND session_id = ? ORDER BY ts ASC, id ASC",
+        (src, sid),
+    ).fetchall()
+    skill_rows = conn.execute(
+        "SELECT * FROM skill_events WHERE source = ? AND session_id = ? ORDER BY ts ASC, id ASC",
+        (src, sid),
+    ).fetchall()
+    tool_rows = conn.execute(
+        "SELECT * FROM tool_results WHERE source = ? AND session_id = ? ORDER BY ts ASC, id ASC",
+        (src, sid),
+    ).fetchall()
+
+    print(f"Session [{src}] {sid}  (api_requests={len(api_rows)}, skill_events={len(skill_rows)}, tool_results={len(tool_rows)})")
+
+    timeline: list[tuple[float, str, sqlite3.Row]] = []
+    for r in api_rows:
+        timeline.append((r["ts"], "api", r))
+    for r in skill_rows:
+        timeline.append((r["ts"], "skill", r))
+    timeline.sort(key=lambda x: (x[0], 0 if x[1] == "skill" else 1))
+
+    prev_ts: float | None = None
+    prev_ctx: int | None = None
+    turn = 0
+    for ts, kind, row in timeline:
+        if kind == "skill":
+            sha = row["file_sha256"] or "-"
+            sz = f"{row['file_bytes']}B/{row['file_lines']}L" if row["file_bytes"] else "-"
+            print(f"  {fmt_ts_short(ts)}  [SKILL] {row['skill_name']}/{row['rel_path']}  sha={sha}  size={sz}  tool={row['tool_name']}")
+        else:
+            turn += 1
+            gap = (ts - prev_ts) if prev_ts is not None else 0.0
+            prev_ts = ts
+            ctx_size = row["input_tokens"] + row["cache_read_tokens"]
+            inferred_compact = is_inferred_compaction(src, ctx_size, prev_ctx)
+            prev_ctx = ctx_size
+            hit = cache_hit_ratio(row["cache_read_tokens"], row["cache_write_tokens"], row["input_tokens"])
+            flags = []
+            if row["is_compaction"] or inferred_compact:
+                flags.append("COMPACT")
+            if gap >= IDLE_GAP_SECONDS and row["cache_write_tokens"] > 0:
+                flags.append(f"IDLE_BUST({int(gap)}s)")
+            if is_subagent_turn(row):
+                flags.append(f"SUBAGENT({row['query_source'] or row['agent_id']})")
+            flag_str = " " + " ".join(flags) if flags else ""
+            print(
+                f"  {fmt_ts_short(ts)}  #{turn:<2} {str(row['model'] or '-'):<22} "
+                f"in={fmt_int(row['input_tokens']):>6} cw={fmt_int(row['cache_write_tokens']):>6} "
+                f"cr={fmt_int(row['cache_read_tokens']):>8} out={fmt_int(row['output_tokens']):>6} "
+                f"hit={fmt_pct(hit):>4} cost={fmt_usd(row['cost_usd']):>7}{flag_str}"
+            )
+    return 0
+
+
+def cmd_sync(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
+    import importlib.util
+
+    shipper_path = SCRIPT_DIR / "ship-antigravity.py"
+    spec = importlib.util.spec_from_file_location("ship_antigravity", shipper_path)
+    if not spec or not spec.loader:
+        raise RuntimeError(f"Could not load shipper module at {shipper_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    since_ts = parse_since(args.backfill) if args.backfill else None
+    agy_stats = mod.ship_transcripts(
+        state_path=DEFAULT_AGY_STATE_PATH,
+        receiver_url=args.receiver_url,
+        events_path=args.events,
+        since_ts=since_ts,
+        direct=args.direct,
+    )
+    print(f"Antigravity sync: {json.dumps(agy_stats)}")
+
+    if args.include_claude or args.backfill:
+        ingest_events(conn, args.events)
+        claude_stats = backfill_claude_transcripts(
+            events_path=args.events,
+            since_ts=since_ts,
+            conn=conn,
+        )
+        print(f"Claude backfill:  {json.dumps(claude_stats)}")
+
+    n = ingest_events(conn, args.events)
+    print(f"SQLite indexed:   +{n} new rows")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="agent-otel", description="Cross-harness agent telemetry & skill attribution CLI")
+    p.add_argument("--events", type=Path, default=DEFAULT_EVENTS_PATH, help=argparse.SUPPRESS)
+    p.add_argument("--db", type=Path, default=DEFAULT_DB_PATH, help=argparse.SUPPRESS)
+    p.add_argument("--receiver-url", default=os.environ.get("AGENT_TELEMETRY_URL", DEFAULT_RECEIVER_URL), help=argparse.SUPPRESS)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("status", help="Show receiver health and indexed telemetry totals")
+
+    sk = sub.add_parser("skills", help="Rank skills by token usage, turns, cache hit rate, and cost")
+    sk.add_argument("--since", default="30d", help="Time window (e.g. 7d, 30d, 2026-12-01)")
+    sk.add_argument("--harness", choices=["claude", "antigravity", "codex"], default=None)
+    sk.add_argument("--by-harness", action="store_true", help="Break down each skill by harness")
+    sk.add_argument("--files", action="store_true", help="Show progressive-disclosure file reach rates")
+    sk.add_argument("--project", default=None, help="Filter to a repo/project basename")
+    sk.add_argument("--limit", type=int, default=30)
+
+    cmp_p = sub.add_parser("compare", help="Compare a skill before/after a date or across SKILL.md SHA-256 versions")
+    cmp_p.add_argument("--skill", required=True, help="Skill name (e.g. my-skill)")
+    cmp_p.add_argument("--before", default=None, help="Cutoff date YYYY-MM-DD (runs strictly before this date)")
+    cmp_p.add_argument("--after", default=None, help="Cutoff date YYYY-MM-DD (defaults to --before)")
+    cmp_p.add_argument("--by-version", action="store_true", help="Group automatically by SKILL.md SHA-256 hash")
+    cmp_p.add_argument("--harness", choices=["claude", "antigravity", "codex"], default=None)
+    cmp_p.add_argument("--project", default=None)
+
+    sess = sub.add_parser("session", help="Show turn-by-turn skill & token timeline for a session")
+    sess.add_argument("session_prefix", help="Session ID or prefix")
+
+    sync = sub.add_parser("sync", help="Ship new Antigravity transcripts and optionally backfill Claude transcripts")
+    sync.add_argument("--backfill", default=None, help="Backfill window (e.g. 14d, 30d)")
+    sync.add_argument("--include-claude", action="store_true", help="Include read-only Claude transcript backfill")
+    sync.add_argument("--direct", action="store_true", help="Append directly to events.jsonl instead of POSTing to :4320")
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    conn = open_db(args.db)
+    try:
+        if args.cmd != "sync":
+            ingest_events(conn, args.events)
+        if args.cmd == "status":
+            return cmd_status(conn, args)
+        if args.cmd == "skills":
+            return cmd_skills(conn, args)
+        if args.cmd == "compare":
+            return cmd_compare(conn, args)
+        if args.cmd == "session":
+            return cmd_session(conn, args)
+        if args.cmd == "sync":
+            return cmd_sync(conn, args)
+        return 2
+    except ValueError as err:
+        print(f"agent-otel: {err}", file=sys.stderr)
+        return 2
+    finally:
+        conn.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

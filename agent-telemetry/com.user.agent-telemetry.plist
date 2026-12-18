@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Local cross-harness OpenTelemetry receiver (127.0.0.1:4320) for Claude Code, Codex, and Antigravity.
+  Template filled in by install.sh and installed to ~/Library/LaunchAgents/com.user.agent-telemetry.plist.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.user.agent-telemetry</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__NODE__</string>
+    <string>__TOOL_DIR__/receiver.mjs</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>__TOOL_DIR__</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>30</integer>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>__PATH__</string>
+  </dict>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>StandardOutPath</key>
+  <string>__DATA_DIR__/receiver.log</string>
+  <key>StandardErrorPath</key>
+  <string>__DATA_DIR__/receiver.log</string>
+</dict>
+</plist>
