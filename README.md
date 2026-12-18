@@ -5,5 +5,7 @@ Small standalone macOS and developer utilities. Each folder is a self-contained 
 ## Available tools
 
 <!-- TOOLS_TABLE_START -->
-_No tools published yet._
+| Tool | Description | Download |
+| --- | --- | --- |
+| [shrink-video](shrink-video/) | Automatically compress new macOS screen recordings into smaller H.264 MP4s. | [shrink-video.zip](https://github.com/echochamber/tools/releases/download/shrink-video-latest/shrink-video.zip) |
 <!-- TOOLS_TABLE_END -->
