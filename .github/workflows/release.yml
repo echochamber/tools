@@ -10,6 +10,10 @@ on:
         required: false
         default: ""
 
+concurrency:
+  group: publish-releases
+  cancel-in-progress: false
+
 permissions:
   contents: write
 
@@ -33,7 +37,7 @@ jobs:
           set -euo pipefail
           if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_TOOL" ]; then
             tools="$INPUT_TOOL"
-          elif [ "$EVENT_NAME" = "workflow_dispatch" ] || [ -z "$BEFORE_SHA" ] || [ "$BEFORE_SHA" = "0000000000000000000000000000000000000000" ]; then
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ] || [ -z "$BEFORE_SHA" ] || [ "$BEFORE_SHA" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
             tools=$(git ls-tree --name-only -d HEAD | grep -v '^\.' || true)
           else
             tools=$(git diff --name-only "$BEFORE_SHA" "$CURRENT_SHA" | awk -F/ 'NF > 1 {print $1}' | sort -u | grep -v '^\.' || true)
@@ -56,6 +60,7 @@ jobs:
           TOOLS: ${{ steps.discover.outputs.tools }}
           REPO: ${{ github.repository }}
           SHA: ${{ github.sha }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
@@ -77,7 +82,7 @@ jobs:
           Standalone zip package for **${tool}**.
 
           - **Download:** [${tool}.zip](https://github.com/${REPO}/releases/download/${tag}/${tool}.zip)
-          - **Docs & source:** [${tool}/](https://github.com/${REPO}/tree/main/${tool})
+          - **Docs & source:** [${tool}/](https://github.com/${REPO}/tree/${REF_NAME}/${tool})
           - **Updated:** ${updated_at} (\`${short_sha}\`)
           - **SHA256:** \`${sha256}\`
           EOF

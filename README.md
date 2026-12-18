@@ -5,7 +5,7 @@ Standalone macOS and developer utilities packaged as self-contained folders with
 Read this to browse published tools, inspect their source, or download the latest zip archive.
 
 - **You want a pre-packaged archive instead of cloning:** download a zip from [Releases](https://github.com/echochamber/tools/releases).
-- **You want install steps for one published tool:** open [agent-telemetry](https://github.com/echochamber/tools/tree/main/agent-telemetry) or [shrink-video](https://github.com/echochamber/tools/tree/main/shrink-video).
+- **You want install steps or options for one tool:** open its folder README in [echochamber/tools](https://github.com/echochamber/tools/tree/main).
 
 ## Available tools
 

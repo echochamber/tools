@@ -9,8 +9,8 @@
       "go": "download a zip from [Releases](https://github.com/echochamber/tools/releases)."
     },
     {
-      "if": "You want install steps for one published tool",
-      "go": "open [agent-telemetry](https://github.com/echochamber/tools/tree/main/agent-telemetry) or [shrink-video](https://github.com/echochamber/tools/tree/main/shrink-video)."
+      "if": "You want install steps or options for one tool",
+      "go": "open its folder README in [echochamber/tools](https://github.com/echochamber/tools/tree/main)."
     }
   ],
   "visitors": [
