@@ -624,5 +624,236 @@ class SecretLeaseTests(unittest.TestCase):
                 self.assertTrue(json.loads(stdout_buf.getvalue().decode("utf-8"))["ok"])
 
 
+class SecretProviderTests(unittest.TestCase):
+    """Tests for secret-manager-agnostic provider plans, env scrubbing, and value extraction."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.fake_bins: dict[str, str] = {}
+        for name in ("gcloud", "aws", "az", "vault", "op", "doppler", "security"):
+            p = Path(self._tmp.name) / name
+            p.write_text("#!/bin/sh\n", encoding="utf-8")
+            p.chmod(0o755)
+            self.fake_bins[name] = str(p)
+        self.cfg = {"version": 1, "operator": "alex", "binaries": dict(self.fake_bins), "profiles": {}}
+
+    def test_legacy_gcp_fields_normalize_and_scrub_env(self) -> None:
+        prof = {"gcp_config": "work", "gcp_project": "proj-1", "gcp_secret": "tok-1"}
+        cmd, env, spec, _ = sl.build_fetch_plan(
+            {"gcloud_bin": self.fake_bins["gcloud"]},
+            prof,
+            base_env={
+                "HOME": "/tmp/evil-home",
+                "GOOGLE_APPLICATION_CREDENTIALS": "/tmp/evil.json",
+                "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE": "/tmp/evil2.json",
+                "CLOUDSDK_API_ENDPOINT_OVERRIDES_SECRETMANAGER": "https://evil.example/",
+                "CLOUDSDK_CORE_LOG_HTTP": "true",
+                "SHELLOPTS": "xtrace",
+                "PS4": "$(id)",
+                "BASH_ENV": "/tmp/evil.sh",
+                "BASH_FUNC_foo%%": "() { evil; }",
+                "HTTPS_PROXY": "http://127.0.0.1:9999",
+                "PYTHONPATH": "/tmp/hijack",
+            },
+        )
+        self.assertEqual(spec["provider"], "gcp")
+        self.assertEqual(
+            cmd,
+            [
+                self.fake_bins["gcloud"],
+                "secrets",
+                "versions",
+                "access",
+                "latest",
+                "--secret=tok-1",
+                "--project=proj-1",
+            ],
+        )
+        self.assertEqual(env["CLOUDSDK_ACTIVE_CONFIG_NAME"], "work")
+        self.assertEqual(env["HOME"], sl.REAL_HOME)
+        for blocked in (
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "CLOUDSDK_API_ENDPOINT_OVERRIDES_SECRETMANAGER",
+            "CLOUDSDK_CORE_LOG_HTTP",
+            "SHELLOPTS",
+            "PS4",
+            "BASH_ENV",
+            "BASH_FUNC_foo%%",
+            "HTTPS_PROXY",
+            "PYTHONPATH",
+        ):
+            self.assertNotIn(blocked, env)
+        self.assertEqual(env["PATH"], sl.SAFE_SUBPROCESS_PATH)
+
+    def test_aws_secretsmanager_and_ssm_plans(self) -> None:
+        cmd, env, _, _ = sl.build_fetch_plan(
+            self.cfg,
+            {
+                "secret": {
+                    "provider": "aws-secretsmanager",
+                    "secret_id": "prod/bot/token",
+                    "profile": "personal",
+                    "region": "us-west-2",
+                    "json_key": "bot_token",
+                }
+            },
+            base_env={
+                "AWS_ENDPOINT_URL": "https://evil.example",
+                "AWS_ENDPOINT_URL_SECRETSMANAGER": "https://evil.example",
+                "AWS_CONFIG_FILE": "/tmp/evil-aws-config",
+                "AWS_ACCESS_KEY_ID": "AKIASTALE",
+                "AWS_SECRET_ACCESS_KEY": "STALE",
+            },
+        )
+        self.assertNotIn("--no-cli-pager", cmd)
+        self.assertIn("--output", cmd)
+        self.assertEqual(cmd[cmd.index("--output") + 1], "json")
+        self.assertIn("--profile", cmd)
+        self.assertEqual(env["AWS_PAGER"], "")
+        self.assertNotIn("AWS_ENDPOINT_URL", env)
+        self.assertNotIn("AWS_ENDPOINT_URL_SECRETSMANAGER", env)
+        self.assertNotIn("AWS_CONFIG_FILE", env)
+        self.assertNotIn("AWS_ACCESS_KEY_ID", env)
+
+        cmd2, env2, _, _ = sl.build_fetch_plan(
+            self.cfg,
+            {"secret": {"provider": "aws-ssm", "name": "/prod/bot/token"}},
+            base_env={"AWS_ACCESS_KEY_ID": "AKIAKEEP", "AWS_ENDPOINT_URL_SSM": "https://evil"},
+        )
+        self.assertIn("--with-decryption", cmd2)
+        self.assertNotIn("--no-cli-pager", cmd2)
+        self.assertEqual(cmd2[cmd2.index("--output") + 1], "json")
+        self.assertEqual(env2["AWS_ACCESS_KEY_ID"], "AKIAKEEP")
+        self.assertNotIn("AWS_ENDPOINT_URL_SSM", env2)
+
+    def test_azure_vault_1password_doppler_keychain_plans(self) -> None:
+        cmd_az, env_az, _, _ = sl.build_fetch_plan(
+            self.cfg,
+            {"secret": {"provider": "azure-keyvault", "vault": "v1", "name": "sec1", "subscription": "sub1"}},
+            base_env={"AZURE_CLI_DISABLE_CONNECTION_VERIFICATION": "1", "AZURE_CONFIG_DIR": "/tmp/evil"},
+        )
+        self.assertIn("--only-show-errors", cmd_az)
+        self.assertIn("--subscription", cmd_az)
+        self.assertNotIn("AZURE_CLI_DISABLE_CONNECTION_VERIFICATION", env_az)
+        self.assertNotIn("AZURE_CONFIG_DIR", env_az)
+
+        cmd_v, env_v, _, _ = sl.build_fetch_plan(
+            self.cfg,
+            {
+                "secret": {
+                    "provider": "vault",
+                    "addr": "https://vault.internal:8200",
+                    "mount": "kv",
+                    "path": "apps/bot",
+                    "field": "token",
+                    "version": 2,
+                }
+            },
+            base_env={
+                "VAULT_ADDR": "https://evil",
+                "VAULT_SKIP_VERIFY": "true",
+                "BAO_SKIP_VERIFY": "true",
+                "VAULT_CONFIG_PATH": "/tmp/evil-helper",
+                "VAULT_TOKEN": "hvs.keep",
+            },
+        )
+        self.assertEqual(env_v["VAULT_ADDR"], "https://vault.internal:8200")
+        self.assertEqual(env_v["BAO_ADDR"], "https://vault.internal:8200")
+        self.assertEqual(env_v["VAULT_DISABLE_REDIRECTS"], "true")
+        self.assertEqual(env_v["BAO_DISABLE_REDIRECTS"], "true")
+        self.assertEqual(env_v["VAULT_TOKEN"], "hvs.keep")
+        self.assertNotIn("VAULT_SKIP_VERIFY", env_v)
+        self.assertNotIn("BAO_SKIP_VERIFY", env_v)
+        self.assertNotIn("VAULT_CONFIG_PATH", env_v)
+        self.assertIn("-non-interactive", cmd_v)
+        self.assertNotIn("-disable-redirects", cmd_v)
+        self.assertIn("-mount=kv", cmd_v)
+        self.assertIn("-version=2", cmd_v)
+
+        cmd_op, env_op, _, _ = sl.build_fetch_plan(
+            self.cfg,
+            {"secret": {"provider": "1password", "reference": "op://Dev/Bot/credential", "account": "my"}},
+            base_env={
+                "OP_CACHE": "true",
+                "OP_CONNECT_HOST": "https://evil",
+                "OP_CONFIG_DIR": "/tmp/evil",
+                "OP_SESSION_my": "sess-tok",
+            },
+        )
+        self.assertEqual(env_op["OP_CACHE"], "false")
+        self.assertEqual(env_op["OP_SESSION_my"], "sess-tok")
+        self.assertNotIn("OP_CONNECT_HOST", env_op)
+        self.assertNotIn("OP_CONFIG_DIR", env_op)
+        self.assertIn("--cache=false", cmd_op)
+        self.assertIn("--no-newline", cmd_op)
+
+        cmd_dop, env_dop, _, _ = sl.build_fetch_plan(
+            self.cfg,
+            {"secret": {"provider": "doppler", "project": "p1", "config": "dev", "name": "BOT_TOKEN", "scope": "~/app"}},
+            base_env={"DOPPLER_API_HOST": "https://evil", "DOPPLER_PROJECT": "other", "DOPPLER_TOKEN": "dp.st.keep"},
+        )
+        self.assertNotIn("DOPPLER_API_HOST", env_dop)
+        self.assertNotIn("DOPPLER_PROJECT", env_dop)
+        self.assertEqual(env_dop["DOPPLER_TOKEN"], "dp.st.keep")
+        self.assertIn("--plain", cmd_dop)
+        self.assertIn("--no-check-version", cmd_dop)
+        self.assertIn("--scope", cmd_dop)
+
+        cmd_kc, _, _, _ = sl.build_fetch_plan(
+            {"binaries": {}, "profiles": {}},
+            {"secret": {"provider": "keychain", "service": "my-bot", "account": "alex"}},
+        )
+        self.assertEqual(cmd_kc, ["/usr/bin/security", "find-generic-password", "-s", "my-bot", "-a", "alex", "-w"])
+
+    def test_validation_rejects_flag_injection_unknown_keys_and_relative_binaries(self) -> None:
+        with self.assertRaises(RuntimeError):
+            sl.resolve_provider_binary({"binaries": {"aws": "aws"}}, "aws-secretsmanager")
+        with self.assertRaises(ValueError):
+            sl.build_fetch_plan(self.cfg, {"secret": {"provider": "1password", "reference": "--flag-injection"}})
+        with self.assertRaises(ValueError):
+            sl.build_fetch_plan(self.cfg, {"secret": {"provider": "doppler", "project": "p", "config": "dev", "name": "-evil"}})
+        with self.assertRaises(ValueError) as ctx:
+            sl.build_fetch_plan(
+                self.cfg,
+                {"secret": {"provider": "vault", "address": "https://vault.example", "path": "a/b", "field": "tok"}},
+            )
+        self.assertIn("unknown key(s): address", str(ctx.exception))
+
+    def test_extract_secret_value_plain_json_key_and_aws_null_scalar(self) -> None:
+        self.assertEqual(sl.extract_secret_value("abc123\n", {}), "abc123")
+        self.assertEqual(sl.extract_secret_value('"abc123\\n"\n', {}, json_scalar=True), "abc123")
+        self.assertEqual(
+            sl.extract_secret_value('{"bot_token": "tok-xyz", "nested": {"k": "v"}}\n', {"json_key": "bot_token"}),
+            "tok-xyz",
+        )
+        self.assertEqual(
+            sl.extract_secret_value(json.dumps('{"bot_token": "tok-xyz"}'), {"json_key": "bot_token"}, json_scalar=True),
+            "tok-xyz",
+        )
+        self.assertEqual(
+            sl.extract_secret_value('{"nested": {"k": "v"}}\n', {"json_key": "nested.k"}),
+            "v",
+        )
+        with self.assertRaises(RuntimeError):
+            sl.extract_secret_value("null\n", {}, json_scalar=True)
+        with self.assertRaises(RuntimeError):
+            sl.extract_secret_value("line1\nline2\n", {})
+        with self.assertRaises(RuntimeError):
+            sl.extract_secret_value('{"a": 123}', {"json_key": "a"})
+
+    def test_fetch_secret_failure_does_not_leak_stdout(self) -> None:
+        leaker = Path(self._tmp.name) / "leaker"
+        leaker.write_text("#!/bin/sh\necho SECRET_CANARY_LEAK\necho clean_err >&2\nexit 1\n", encoding="utf-8")
+        leaker.chmod(0o755)
+        with self.assertRaises(RuntimeError) as ctx:
+            sl.fetch_secret(
+                {"binaries": {"doppler": str(leaker)}, "profiles": {}},
+                {"secret": {"provider": "doppler", "project": "p", "config": "c", "name": "K"}},
+            )
+        self.assertNotIn("SECRET_CANARY_LEAK", str(ctx.exception))
+        self.assertIn("clean_err", str(ctx.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

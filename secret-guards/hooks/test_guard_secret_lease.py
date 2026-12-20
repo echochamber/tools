@@ -326,5 +326,102 @@ class GuardSecretLeaseConfigTests(unittest.TestCase):
         self.assertIn(str(box.config_path), shown["protected_paths"])
 
 
+class GuardSecretLeaseMultiProviderTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.box = Sandbox(
+            {"protected_paths": []},
+            {
+                "version": 1,
+                "operator": "alex",
+                "profiles": {
+                    "gcp-bot": {"secret": {"provider": "gcp", "project": "p", "name": "gcp-tok"}, "upstream": "https://example.com"},
+                    "aws-sm-bot": {
+                        "secret": {
+                            "provider": "aws-secretsmanager",
+                            "secret_id": "arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/aws-bot-AbCdEf",
+                        },
+                        "upstream": "https://example.com",
+                    },
+                    "aws-sm-named": {
+                        "secret": {"provider": "aws-secretsmanager", "secret_id": "prod/named-bot"},
+                        "upstream": "https://example.com",
+                    },
+                    "aws-ssm-bot": {"secret": {"provider": "aws-ssm", "name": "/prod/ssm-bot/token"}, "upstream": "https://example.com"},
+                    "az-bot": {"secret": {"provider": "azure-keyvault", "vault": "myvault", "name": "az-bot-tok"}, "upstream": "https://example.com"},
+                    "vault-bot": {"secret": {"provider": "vault", "mount": "kv", "path": "apps/vault-bot", "field": "token"}, "upstream": "https://example.com"},
+                    "vault-bad-mount": {"secret": {"provider": "vault", "mount": 123, "path": "apps/weird", "field": "token"}, "upstream": "https://example.com"},
+                    "op-bot": {"secret": {"provider": "1password", "reference": "op://Dev/OpBotItem/credential"}, "upstream": "https://example.com"},
+                    "doppler-bot": {"secret": {"provider": "doppler", "project": "dop-proj", "config": "dev", "name": "DOP_BOT_TOKEN"}, "upstream": "https://example.com"},
+                    "kc-bot": {"secret": {"provider": "keychain", "service": "kc-bot-svc"}, "upstream": "https://example.com"},
+                },
+            },
+        )
+        self.addCleanup(self.box.close)
+        self.gsl = self.box.module()
+
+    def _join(self, *parts: str) -> str:
+        return " ".join(parts)
+
+    def test_denies_direct_and_bypass_fetches_across_all_providers(self) -> None:
+        denied = [
+            (self._join("gcloud", "beta", "secrets", "versions", "access", "latest", "--secret=gcp-tok"), "gcp-bot"),
+            (self._join("gcloud", "--project", "manapool-prod", "secrets", "versions", "access", "latest", "--secret=gcp-tok"), "gcp-bot"),
+            (self._join("gcloud", "secrets", "versions", "access", "projects/p/secrets/gcp-tok/versions/latest"), "gcp-bot"),
+            (self._join("aws", "--profile", "prod-ro", "--region", "us-east-1", "secretsmanager", "get-secret-value", "--secret-id", "prod/aws-bot"), "aws-sm-bot"),
+            (self._join("aws", "secretsmanager", "get-secret-value", "--secret-id", "arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/named-bot-XyZ987"), "aws-sm-named"),
+            (self._join("aws", "secretsmanager", "batch-get-secret-value", "--secret-id-list", "prod/aws-bot"), "aws-sm-bot"),
+            (self._join("aws", "secretsmanager", "batch-get-secret-value", "--filters", "Key=tag-key,Values=x"), "aws-sm-bot"),
+            (self._join("aws", "ssm", "get-parameter", "--name", "/prod/ssm-bot/token"), "aws-ssm-bot"),
+            (self._join("aws", "ssm", "get-parameter", "--name", "arn:aws:ssm:us-east-1:123456789012:parameter/prod/ssm-bot/token"), "aws-ssm-bot"),
+            (self._join("aws", "ssm", "get-parameters-by-path", "--path", "/prod/", "--recursive"), "aws-ssm-bot"),
+            (self._join("az", "keyvault", "secret", "show", "--vault-name", "myvault", "--name", "AZ-BOT-TOK"), "az-bot"),
+            (self._join("az", "keyvault", "secret", "download", "--vault-name", "myvault", "--name", "az-bot-tok", "-f", "/tmp/x"), "az-bot"),
+            (self._join("vault", "-namespace", "eng-team", "kv", "get", "-mount=kv", "apps/vault-bot"), "vault-bot"),
+            (self._join("vault", "-namespace=eng", "read", "kv/data/apps/vault-bot"), "vault-bot"),
+            (self._join("bao", "kv", "get", "kv/apps/vault-bot"), "vault-bot"),
+            (self._join("op", "--account", "my-team", "read", "op://dev/opbotitem/credential"), "op-bot"),
+            (self._join("op", "item", "get", "OpBotItem", "--reveal"), "op-bot"),
+            (self._join("doppler", "-p", "dop-proj", "secrets", "get", "DOP_BOT_TOKEN", "--plain"), "doppler-bot"),
+            (self._join("doppler", "secrets", "download", "--project", "dop-proj", "--no-file"), "doppler-bot"),
+            (self._join("doppler", "run", "--project", "dop-proj", "--", "env"), "doppler-bot"),
+            (self._join("doppler", "secrets", "--project", "dop-proj", "--json"), "doppler-bot"),
+            (self._join("security", "find-generic-password", "-s", "kc-bot-svc", "-w"), "kc-bot"),
+            (self._join("security", "dump-keychain", "-ad"), "kc-bot"),
+        ]
+        for cmd, prof in denied:
+            res = self.gsl.evaluate("Bash", {"command": cmd}, str(self.box.root), is_agy=False)
+            self.assertIsNotNone(res, cmd)
+            assert res is not None
+            self.assertIn(f"secret-lease start {prof}", res, cmd)
+
+        # Env file referencing a profiled 1Password URI is also caught.
+        env_file = self.box.root / ".env.op"
+        env_file.write_text("BOT=op://Dev/OpBotItem/credential\n", encoding="utf-8")
+        res = self.gsl.evaluate(
+            "Bash", {"command": self._join("op", "run", f"--env-file={env_file}", "--", "env")}, str(self.box.root), is_agy=False
+        )
+        self.assertIsNotNone(res)
+        assert res is not None
+        self.assertIn("secret-lease start op-bot", res)
+
+    def test_allows_unrelated_secrets_and_safe_metadata_commands(self) -> None:
+        allowed = [
+            self._join("aws", "secretsmanager", "get-secret-value", "--secret-id", "other/unrelated"),
+            self._join("aws", "ssm", "get-parameters-by-path", "--path", "/staging/"),
+            self._join("az", "keyvault", "secret", "show", "--vault-name", "myvault", "--name", "other-sec"),
+            self._join("vault", "kv", "get", "-mount=kv", "apps/other-app"),
+            self._join("op", "read", "op://Dev/OtherItem/password"),
+            self._join("doppler", "secrets", "get", "OTHER_KEY", "--project", "other-proj"),
+            self._join("doppler", "secrets", "get", "DOP_BOT_TOKEN", "--project", "other-proj"),
+            self._join("doppler", "secrets", "download", "--project", "other-proj", "--no-file"),
+            self._join("doppler", "run", "--", "npm", "test"),
+            self._join("doppler", "secrets", "--project", "dop-proj", "--only-names"),
+            self._join("security", "find-generic-password", "-s", "other-svc", "-w"),
+            self._join("security", "dump-keychain"),
+        ]
+        for cmd in allowed:
+            self.assertIsNone(self.gsl.evaluate("Bash", {"command": cmd}, str(self.box.root), is_agy=False), cmd)
+
+
 if __name__ == "__main__":
     unittest.main()

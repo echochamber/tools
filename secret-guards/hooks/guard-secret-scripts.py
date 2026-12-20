@@ -13,28 +13,31 @@ INTENT: A safeguard against well-meaning agents, not a defense against a malicio
        - the fetch is written to a file through a shell redirect, tee, or heredoc
          rather than the Write/Edit tools.
      This hook covers those common forms. A command that is obfuscated, assembled at
-     runtime, or that calls the Secret Manager API directly will get past it. Real
+     runtime, or that calls a secret manager API directly will get past it. Real
      enforcement is IAM on the secrets themselves; this hook keeps an agent's normal
      habits from quietly routing around the human approval step.
 
 RULES: Enforced the same way in Claude Code, Codex, and Antigravity:
-     1. Any script containing a secret-fetching call (Secret Manager, AWS Secrets
-        Manager or SSM, 1Password, macOS Keychain, Vault) must be written only inside
-        the sanctioned zones (by default ~/.local/share/secret-scripts/ or
-        /tmp/claude-secrets/); writes elsewhere are denied with a redirect message.
+     1. Any script containing a secret-fetching call (GCP Secret Manager, AWS
+        Secrets Manager or SSM, Azure Key Vault, HashiCorp Vault/OpenBao,
+        1Password, Doppler, macOS Keychain, or extra_fetch_patterns) must be
+        written only inside the sanctioned zones (by default
+        ~/.local/share/secret-scripts/ or /tmp/claude-secrets/); writes elsewhere
+        are denied with a redirect message.
      2. Executing any script in the sanctioned zones, running an inline
-        secret-fetching command, or executing ANY local script on disk whose contents
-        contain secret-fetching calls requires interactive human approval
+        secret-fetching command, or executing ANY local script on disk whose
+        contents contain secret-fetching calls requires interactive human approval
         (`ask` / `force_ask`), preventing silent execution by background agents.
 
 ADDED: 2026-11-30.
        Registered in ~/.claude/settings.json (PreToolUse),
        ~/.codex/hooks.json (PreToolUse), and ~/.gemini/config/hooks.json (PreToolUse).
        INTENT section added 2026-12-18.
-CHANGED: 2026-12-18: the sanctioned
-       folders and extra secret-fetching patterns are now configurable so the hook
-       can be published, from guard-secret-scripts.config.json beside this script
-       (see guard-secret-scripts.config.example.json).
+CHANGED: 2026-12-18: the sanctioned folders and extra secret-fetching patterns are
+       now configurable from guard-secret-scripts.config.json beside this script.
+CHANGED: 2026-12-20: expanded built-in secret manager detection to cover Azure Key
+       Vault, Doppler, OpenBao, and additional read/export/run subcommands across
+       all supported secret managers.
 
 CONFIG: <this script, symlinks resolved, minus .py>.config.json. There is no
      environment or argv override, so nothing an agent controls can repoint it.
@@ -70,7 +73,7 @@ DEFAULT_CONFIG: dict = {
         {"path": "/tmp/claude-secrets", "note": "ephemeral"},
     ],
     # More secret-fetching commands to recognize, on top of SECRET_FETCH_PATTERNS:
-    #   {"label": "Doppler CLI", "regex": "\\bdoppler\\s+secrets\\s+get\\b"}
+    #   {"label": "Infisical CLI", "regex": "\\binfisical\\s+(?:secrets\\s+get|export|run)\\b"}
     "extra_fetch_patterns": [],
 }
 
@@ -144,7 +147,6 @@ for _d in CONFIG["sanctioned_dirs"]:
         if _cand not in SANCTIONED_DIRS:
             SANCTIONED_DIRS.append(_cand)
 _DIR_LABELS = [_d["path"].rstrip("/") + "/" for _d in CONFIG["sanctioned_dirs"]]
-# "~/a/ or /tmp/b/", and the same with each folder's note: "~/a/ (persistent) or /tmp/b/ (ephemeral)".
 DIRS_TEXT = _or_join(_DIR_LABELS)
 DIRS_TEXT_NOTED = _or_join(
     [f"{lbl} ({_d['note']})" if _d.get("note") else lbl for lbl, _d in zip(_DIR_LABELS, CONFIG["sanctioned_dirs"])]
@@ -154,14 +156,76 @@ FILE_WRITE_TOOLS = {"Write", "Edit", "MultiEdit", "NotebookEdit", "write_file", 
 SHELL_TOOLS = {"Bash", "shell", "run_command"}
 DOC_EXTS = {".md", ".txt", ".rst"}
 
+# Flag values forbid only a leading hyphen so hyphenated names like manapool-prod or us-east-1 still match.
+_OPT_FLAGS = r"(?:\s+-[^\s;&|\n]+(?:\s+[^\s;&|\n-][^\s;&|\n]*)?)*"
+_DASH_FLAGS = _OPT_FLAGS
+
+SUPPORTED_PROVIDERS = (
+    "gcp",
+    "aws-secretsmanager",
+    "aws-ssm",
+    "azure-keyvault",
+    "vault",
+    "1password",
+    "doppler",
+    "keychain",
+)
+
 SECRET_FETCH_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
-    ("gcloud secrets versions access", re.compile(r"\bgcloud\b[^;&|\n]*\bsecrets\s+versions\s+access\b")),
-    ("aws secretsmanager get-secret-value", re.compile(r"\baws\b[^;&|\n]*\bsecretsmanager\s+get-secret-value\b")),
-    ("aws ssm get-parameter --with-decryption", re.compile(r"\baws\b[^;&|\n]*\bssm\s+get-parameter(?:s|s-by-path)?\b[^;&|\n]*--with-decryption\b")),
-    ("1Password CLI (op read / item get)", re.compile(r"(?:^|[;&|(`\s])op\s+(?:read|item\s+get)\b")),
-    ("macOS Keychain (security find-*-password)", re.compile(r"\bsecurity\s+find-(?:generic|internet)-password\b")),
-    ("HashiCorp Vault (vault kv get / read)", re.compile(r"\bvault\s+(?:kv\s+get|read)\b")),
+    (
+        "GCP Secret Manager (gcloud)",
+        re.compile(
+            r"\bgcloud(?:\s+(?:alpha|beta|-[^\s;&|\n]+(?:\s+[^\s;&|\n-][^\s;&|\n]*)?))*\s+secrets\s+versions\s+access\b"
+        ),
+    ),
+    (
+        "AWS Secrets Manager (aws)",
+        re.compile(
+            r"\baws" + _OPT_FLAGS + r"\s+secretsmanager\s+(?:get-secret-value|batch-get-secret-value)\b"
+        ),
+    ),
+    (
+        "AWS SSM Parameter Store (aws)",
+        re.compile(
+            r"\baws" + _OPT_FLAGS + r"\s+ssm\s+get-parameter(?:s|s-by-path)?\b[^;&|\n]*--with-decryption\b"
+        ),
+    ),
+    (
+        "Azure Key Vault (az)",
+        re.compile(
+            r"\baz" + _OPT_FLAGS + r"\s+keyvault\s+secret\s+(?:show|show-deleted|download|backup)\b"
+        ),
+    ),
+    (
+        "HashiCorp Vault / OpenBao (vault)",
+        re.compile(r"\b(?:vault|bao)" + _DASH_FLAGS + r"\s+(?:kv\s+get|read|unwrap)\b"),
+    ),
+    (
+        "1Password CLI (op)",
+        re.compile(
+            r"(?:^|[;&|(`\s])(?:[^\s;|&(`]*/)?op"
+            + _OPT_FLAGS
+            + r"\s+(?:read|item\s+get|document\s+get|inject|run|environment\s+(?:get|secret\s+(?:get|list)))\b"
+        ),
+    ),
+    (
+        "Doppler CLI (doppler)",
+        re.compile(
+            r"\bdoppler" + _OPT_FLAGS + r"\s+(?:secrets\s+(?:get|download|substitute)|run)\b"
+        ),
+    ),
+    (
+        "macOS Keychain (security)",
+        re.compile(
+            r"\bsecurity(?:\s+-[^\s;&|\n]+)*\s+(?:find-(?:generic|internet)-password|dump-keychain\b[^;&|\n]*\s-[A-Za-z]*d)\b"
+        ),
+    ),
 ]
+
+DOPPLER_BARE_SECRETS_RE = re.compile(
+    r"\bdoppler" + _OPT_FLAGS + r"\s+secrets\b(?P<rest>[^;&|\n]*)"
+)
+DOPPLER_NON_READ_SUBCMDS = {"delete", "notes", "set", "upload"}
 
 SECRET_FETCH_PATTERNS += [(_e["label"], re.compile(_e["regex"])) for _e in CONFIG["extra_fetch_patterns"]]
 
@@ -197,12 +261,28 @@ def is_under_sanctioned(raw_path: str, cwd: str = "") -> bool:
     return False
 
 
+def _is_doppler_bare_secrets_read(text: str) -> bool:
+    for m in DOPPLER_BARE_SECRETS_RE.finditer(text):
+        rest = m.group("rest")
+        if re.search(r"(?:^|\s)(?:--only-names|--help)(?:\s|$)", rest):
+            continue
+        first_word = re.match(r"^\s*([a-z-]+)\b", rest)
+        if first_word and first_word.group(1) in DOPPLER_NON_READ_SUBCMDS:
+            continue
+        return True
+    return False
+
+
 def find_secret_fetch(text: str) -> str | None:
     if not text:
         return None
+    # Collapse shell backslash-newline continuations so multiline commands match reliably.
+    normalized = text.replace("\\\n", " ")
     for label, rx in SECRET_FETCH_PATTERNS:
-        if rx.search(text):
+        if rx.search(normalized):
             return label
+    if _is_doppler_bare_secrets_read(normalized):
+        return "Doppler CLI (doppler)"
     return None
 
 
@@ -256,12 +336,10 @@ def extract_executed_scripts(cmd: str, cwd: str) -> list[str]:
         head = seg[i]
         head_base = os.path.basename(head)
         if head_base in INTERPRETERS:
-            # Find the first non-flag arg that looks like a file path
             j = i + 1
             while j < len(seg):
                 arg = seg[j]
                 if arg in ("-c", "-e", "-m"):
-                    # Inline code, handled by inline regex check
                     break
                 if arg.startswith("-"):
                     j += 1
@@ -385,6 +463,7 @@ def show_config() -> int:
                 "sanctioned_dirs": SANCTIONED_DIRS,
                 "redirect_text": DIRS_TEXT_NOTED,
                 "fetch_patterns": [label for label, _ in SECRET_FETCH_PATTERNS],
+                "supported_providers": list(SUPPORTED_PROVIDERS),
             },
             indent=2,
         )
@@ -433,7 +512,6 @@ def main() -> int:
             print(json.dumps({"decision": agy_dec, "reason": reason}))
         return 0
 
-    # claude / codex mode
     tool_name = payload.get("tool_name") or ""
     args = payload.get("tool_input") or {}
     cwd = payload.get("cwd") or ""

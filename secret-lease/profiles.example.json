@@ -2,32 +2,75 @@
   "_about": "Copy to profiles.json beside secret-lease, or to ~/.config/secret-lease/profiles.json, and edit. Keys starting with _ are ignored.",
   "version": 1,
   "operator": "your-name",
-  "gcloud_bin": "/absolute/path/to/google-cloud-sdk/bin/gcloud",
+  "binaries": {
+    "gcloud": "/absolute/path/to/google-cloud-sdk/bin/gcloud",
+    "aws": "/usr/local/bin/aws",
+    "az": "/opt/homebrew/bin/az",
+    "vault": "/opt/homebrew/bin/vault",
+    "op": "/opt/homebrew/bin/op",
+    "doppler": "/opt/homebrew/bin/doppler",
+    "security": "/usr/bin/security"
+  },
   "profiles": {
-    "example-bot": {
+    "example-gcp-bot": {
       "kind": "discord",
-      "gcp_config": "default",
-      "gcp_project": "example-project",
-      "gcp_secret": "example-bot-token",
+      "secret": {
+        "provider": "gcp",
+        "config": "default",
+        "project": "example-project",
+        "name": "example-bot-token"
+      },
       "upstream": "https://discord.com",
       "allowed_path_prefixes": ["/api/v10/"],
       "auth_header": "Authorization",
       "auth_value_template": "Bot {secret}",
       "default_ttl": "2h",
       "max_ttl": "4h",
-      "description": "Example Discord bot token"
+      "description": "Example Discord bot token in Google Cloud Secret Manager"
     },
-    "example-api": {
-      "gcp_config": "default",
-      "gcp_project": "example-project",
-      "gcp_secret": "example-api-key",
+    "example-aws-api": {
+      "secret": {
+        "provider": "aws-secretsmanager",
+        "profile": "default",
+        "region": "us-east-1",
+        "secret_id": "prod/example-api",
+        "json_key": "api_key"
+      },
       "upstream": "https://api.example.com",
       "allowed_path_prefixes": ["/v1/"],
       "auth_header": "Authorization",
       "auth_value_template": "Bearer {secret}",
       "default_ttl": "1h",
       "max_ttl": "2h",
-      "description": "Example bearer-token API"
+      "description": "Example API key stored as JSON in AWS Secrets Manager"
+    },
+    "example-1password-api": {
+      "secret": {
+        "provider": "1password",
+        "reference": "op://Dev/Example API/credential"
+      },
+      "upstream": "https://api.example.com",
+      "allowed_path_prefixes": ["/v1/"],
+      "auth_header": "Authorization",
+      "auth_value_template": "Bearer {secret}",
+      "default_ttl": "1h",
+      "max_ttl": "2h",
+      "description": "Example API token stored in 1Password"
+    },
+    "example-doppler-api": {
+      "secret": {
+        "provider": "doppler",
+        "project": "example-project",
+        "config": "dev",
+        "name": "EXAMPLE_API_KEY"
+      },
+      "upstream": "https://api.example.com",
+      "allowed_path_prefixes": ["/v1/"],
+      "auth_header": "Authorization",
+      "auth_value_template": "Bearer {secret}",
+      "default_ttl": "1h",
+      "max_ttl": "2h",
+      "description": "Example API token stored in Doppler"
     }
   }
 }

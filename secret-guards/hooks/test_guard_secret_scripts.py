@@ -94,6 +94,65 @@ class GuardSecretScriptsTests(unittest.TestCase):
         })
         self.assertEqual(res["hookSpecificOutput"]["permissionDecision"], "ask")
 
+    def test_asks_across_all_built_in_secret_managers(self):
+        positives = [
+            " ".join(["gcloud", "beta", "secrets", "versions", "access", "latest", "--secret=x"]),
+            " ".join(["gcloud", "--project", "manapool-prod", "secrets", "versions", "access", "latest", "--secret=x"]),
+            " ".join(["aws", "--profile", "prod-ro", "--region", "us-east-1", "secretsmanager", "get-secret-value", "--secret-id", "x"]),
+            " ".join(["aws", "secretsmanager", "batch-get-secret-value", "--secret-id-list", "x"]),
+            " ".join(["aws", "ssm", "get-parameters-by-path", "--path", "/p", "--with-decryption"]),
+            " ".join(["aws", "ssm", "get-parameter", "--name", "/p", "\\\n", "--with-decryption"]),
+            " ".join(["az", "keyvault", "secret", "show", "--vault-name", "v", "--name", "s"]),
+            " ".join(["az", "keyvault", "secret", "download", "--vault-name", "v", "--name", "s", "-f", "out"]),
+            " ".join(["vault", "-namespace", "eng-team", "kv", "get", "-mount=secret", "foo"]),
+            " ".join(["vault", "read", "secret/data/foo"]),
+            " ".join(["vault", "unwrap", "hvs.tok"]),
+            " ".join(["bao", "kv", "get", "secret/foo"]),
+            " ".join(["op", "--account", "my-team", "read", "op://v/i/f"]),
+            " ".join(["/opt/homebrew/bin/op", "--account", "my-team", "item", "get", "Item"]),
+            " ".join(["op", "document", "get", "Doc"]),
+            " ".join(["op", "inject", "-i", "a.tpl"]),
+            " ".join(["op", "run", "--", "env"]),
+            " ".join(["op", "environment", "secret", "get", "FOO"]),
+            " ".join(["doppler", "-p", "my-proj", "secrets", "get", "FOO", "--plain"]),
+            " ".join(["doppler", "secrets", "download", "--no-file"]),
+            " ".join(["doppler", "secrets", "substitute", "a.tpl"]),
+            " ".join(["doppler", "run", "--", "env"]),
+            " ".join(["doppler", "secrets", "--project", "p", "--json"]),
+            " ".join(["security", "find-generic-password", "-s", "svc", "-w"]),
+            " ".join(["security", "find-internet-password", "-s", "host", "-w"]),
+            " ".join(["security", "dump-keychain", "-ad"]),
+        ]
+        for cmd in positives:
+            res = run_hook("claude", {"tool_name": "Bash", "tool_input": {"command": cmd}})
+            self.assertIsNotNone(res, cmd)
+            self.assertEqual(res["hookSpecificOutput"]["permissionDecision"], "ask", cmd)
+
+    def test_no_false_positives_on_safe_commands_and_linear_regex_time(self):
+        import time
+
+        negatives = [
+            "echo 'my vault can read files'",
+            "python3 -c 'op = 1; read = 2'",
+            "stop read foo",
+            " ".join(["doppler", "secrets", "--only-names"]),
+            " ".join(["doppler", "secrets", "--help"]),
+            " ".join(["doppler", "secrets", "set", "FOO=bar"]),
+            " ".join(["doppler", "projects"]),
+            " ".join(["security", "dump-keychain"]),
+            " ".join(["aws", "ssm", "get-parameter", "--name", "/public/config"]),
+            " ".join(["az", "keyvault", "secret", "list", "--vault-name", "v"]),
+            " ".join(["vault", "status"]),
+        ]
+        for cmd in negatives:
+            res = run_hook("claude", {"tool_name": "Bash", "tool_input": {"command": cmd}})
+            self.assertIsNone(res, cmd)
+
+        stress = "aws " + " ".join(f"--flag{i} val{i}" for i in range(60)) + " s3 ls"
+        t0 = time.monotonic()
+        self.assertIsNone(run_hook("claude", {"tool_name": "Bash", "tool_input": {"command": stress}}))
+        self.assertLess(time.monotonic() - t0, 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,30 +7,31 @@ INTENT: A safeguard against well-meaning agents, not a defense against a malicio
      expired, or read-only, each of which would quietly defeat the lease model:
        - starting or extending its own lease (`secret-lease start`) instead of
          asking the human;
-       - fetching the profiled token straight from Secret Manager to "just make the
-         call";
+       - fetching the profiled token straight from its secret manager (GCP, AWS,
+         Azure, Vault/OpenBao, 1Password, Doppler, or macOS Keychain) to "just
+         make the call";
+       - running bulk-export commands against a profiled secret store;
        - reading the lease state file or a local token file;
        - editing secret-lease code or profiles to widen a scope or allow writes.
-     A naive check that only blocks `secret-lease start` misses the other three, so
-     this hook covers all of them. Matching is by command shape and path, so an
-     obfuscated or runtime-assembled command will get past it. Denial messages state
-     that the block is deliberate policy and name the exact command to ask the human
-     to run, so the agent stops and asks rather than hunting for another route.
+     Matching is by command shape and path, so an obfuscated or runtime-assembled
+     command will get past it. Denial messages state that the block is deliberate
+     policy and name the exact command to ask the human to run, so the agent stops
+     and asks rather than hunting for another route.
 
 WHY: Agents must be blocked from starting/stopping leases themselves, tampering
      with secret-lease code/profiles, bypassing the proxy by fetching profiled
-     Secret Manager tokens directly, or reading local token files that a lease
-     profile replaces. Denials return explicit policy framing and the exact
-     command to ask the operator (the person who mints leases) to run.
+     secrets directly, or reading local token files that a lease profile replaces.
+     Denials return explicit policy framing and the exact command to ask the
+     operator (the person who mints leases) to run.
 ADDED: 2026-12-13.
        Registered in ~/.claude/settings.json (PreToolUse),
        ~/.codex/hooks.json (PreToolUse), and ~/.gemini/config/hooks.json (PreToolUse).
        INTENT section added 2026-12-18.
-CHANGED: 2026-12-18: machine-specific
-       paths, secret names and the operator's name moved out of the code so the hook
-       can be published. They now come from guard-secret-lease.config.json beside
-       this script (see guard-secret-lease.config.example.json) and from the
-       secret-lease profiles config it points at.
+CHANGED: 2026-12-18: machine-specific paths, secret names and the operator's name
+       moved to guard-secret-lease.config.json beside this script.
+CHANGED: 2026-12-20: secret-manager-agnostic provider matching added for GCP
+       Secret Manager, AWS Secrets Manager, AWS SSM Parameter Store, Azure Key
+       Vault, HashiCorp Vault/OpenBao, 1Password, Doppler, and macOS Keychain.
 
 CONFIG: <this script, symlinks resolved, minus .py>.config.json. There is no
      environment or argv override, so nothing an agent controls can repoint it.
@@ -62,8 +63,31 @@ CONFIG_PATH = os.path.splitext(SELF_PATH)[0] + ".config.json"
 DEFAULT_STATE_DIR = os.path.join(HOME, ".local", "state", "secret-lease")
 DEFAULT_OPERATOR = "the user"
 
+SUPPORTED_PROVIDERS = (
+    "gcp",
+    "aws-secretsmanager",
+    "aws-ssm",
+    "azure-keyvault",
+    "vault",
+    "1password",
+    "doppler",
+    "keychain",
+)
+
+PROVIDER_LABELS: dict[str, str] = {
+    "gcp": "Google Cloud Secret Manager",
+    "aws-secretsmanager": "AWS Secrets Manager",
+    "aws-ssm": "AWS SSM Parameter Store",
+    "azure-keyvault": "Azure Key Vault",
+    "vault": "HashiCorp Vault",
+    "1password": "1Password",
+    "doppler": "Doppler",
+    "keychain": "macOS Keychain",
+    "any": "its secret manager",
+}
+
 DEFAULT_CONFIG: dict[str, Any] = {
-    # The secret-lease profiles config: maps Secret Manager secret ids to lease
+    # The secret-lease profiles config: maps secret manager entries to lease
     # profiles and names the operator.
     "profiles_path": "~/.config/secret-lease/profiles.json",
     # Files and folders agents may read but not modify (this script, its config
@@ -143,7 +167,6 @@ def _token_path_entry(entry: dict[str, Any]) -> dict[str, Any]:
     except ValueError:
         under_home = False
     if under_home:
-        # Match the folder however the home directory is spelled in a shell command.
         any_home = re.escape(os.path.dirname(HOME)) + r"/[^/\s'\"]+"
         pattern = (
             r"(?:~|\$HOME|\$\{HOME\}|" + any_home + ")/"
@@ -210,28 +233,189 @@ WRITER_CMDS = {
 }
 INPLACE_CMDS = {"sed", "gsed", "perl"}
 HUMAN_ONLY_SUBCMDS = {"start", "stop", "_serve"}
+MAX_REF_FILE_BYTES = 256 * 1024
 
 QUOTED_HEREDOC_RE = re.compile(
     r"(<<-?\s*(['\"])(\w+)\2[^\n]*)\n.*?\n\s*\3(?=\n|$)",
     re.DOTALL,
 )
 PATCH_FILE_RE = re.compile(r"^\*\*\* (?:Update|Add|Delete) File: (.+)$", re.MULTILINE)
-GCLOUD_WORD_RE = re.compile(r"\bgcloud\b")
-SECRETS_ACCESS_RE = re.compile(r"\bsecrets\s+versions\s+access\b")
 LEASE_CLIENT_RE = re.compile(r"\bLeaseClient\s*\(\s*['\"]([A-Za-z0-9._-]+)['\"]")
 
+# Provider-specific secret-fetching command detectors (single non-overlapping flag branch to guarantee linear-time matching).
+# Flag values forbid only a leading hyphen so hyphenated names like manapool-prod or us-east-1 still match.
+_OPT_FLAGS = r"(?:\s+-[^\s;&|\n]+(?:\s+[^\s;&|\n-][^\s;&|\n]*)?)*"
+_DASH_FLAGS = _OPT_FLAGS
 
-def load_secret_map(profiles_path: str = DEFAULT_PROFILES_PATH) -> dict[str, str]:
-    mapping = dict(FALLBACK_SECRET_TO_PROFILE)
+PROVIDER_FETCH_RES: dict[str, re.Pattern[str]] = {
+    "gcp": re.compile(
+        r"\bgcloud(?:\s+(?:alpha|beta|-[^\s;&|\n]+(?:\s+[^\s;&|\n-][^\s;&|\n]*)?))*\s+secrets\s+versions\s+access\b"
+    ),
+    "aws-secretsmanager": re.compile(
+        r"\baws" + _OPT_FLAGS + r"\s+secretsmanager\s+(?:get-secret-value|batch-get-secret-value)\b"
+    ),
+    "aws-ssm": re.compile(
+        r"\baws" + _OPT_FLAGS + r"\s+ssm\s+get-parameter(?:s|s-by-path)?\b"
+    ),
+    "azure-keyvault": re.compile(
+        r"\baz" + _OPT_FLAGS + r"\s+keyvault\s+secret\s+(?:show|show-deleted|download|backup)\b"
+    ),
+    "vault": re.compile(
+        r"\b(?:vault|bao)" + _DASH_FLAGS + r"\s+(?:kv\s+get|read|unwrap)\b"
+    ),
+    "1password": re.compile(
+        r"(?:^|[;&|(`\s])(?:[^\s;|&(`]*/)?op"
+        + _OPT_FLAGS
+        + r"\s+(?:read|item\s+get|document\s+get|inject|run|environment\s+(?:get|secret\s+(?:get|list)))\b"
+    ),
+    "doppler": re.compile(
+        r"\bdoppler" + _OPT_FLAGS + r"\s+(?:secrets\s+(?:get|download|substitute)|run)\b"
+    ),
+    "keychain": re.compile(
+        r"\bsecurity(?:\s+-[^\s;&|\n]+)*\s+(?:find-(?:generic|internet)-password|dump-keychain)\b"
+    ),
+}
+
+DOPPLER_BARE_SECRETS_RE = re.compile(
+    r"\bdoppler" + _OPT_FLAGS + r"\s+secrets\b(?P<rest>[^;&|\n]*)"
+)
+DOPPLER_NON_READ_SUBCMDS = {"delete", "notes", "set", "upload"}
+DOPPLER_BULK_SECRETS_RE = re.compile(
+    r"\bdoppler" + _OPT_FLAGS + r"\s+secrets\s+(?:download|substitute)\b"
+)
+DOPPLER_RUN_RE = re.compile(r"\bdoppler" + _OPT_FLAGS + r"\s+run\b")
+AWS_SM_BATCH_FILTERS_RE = re.compile(
+    r"\baws" + _OPT_FLAGS + r"\s+secretsmanager\s+batch-get-secret-value\b[^;&|\n]*--filters\b"
+)
+AWS_SSM_BY_PATH_RE = re.compile(
+    r"\baws" + _OPT_FLAGS + r"\s+ssm\s+get-parameters-by-path\b"
+)
+KEYCHAIN_DUMP_DECRYPT_RE = re.compile(
+    r"\bsecurity(?:\s+-[^\s;&|\n]+)*\s+dump-keychain\b[^;&|\n]*\s-[A-Za-z]*d\b"
+)
+AWS_SM_ARN_RE = re.compile(r"^arn:aws[^:]*:secretsmanager:[^:]*:[^:]*:secret:(.+)$")
+AWS_SM_ARN_SUFFIX_RE = re.compile(r"-[A-Za-z0-9]{6}$")
+
+
+def _extract_profile_secret_spec(spec: dict[str, Any]) -> dict[str, Any] | None:
+    raw = spec.get("secret")
+    if isinstance(raw, dict):
+        provider = raw.get("provider")
+        if isinstance(provider, str) and provider in SUPPORTED_PROVIDERS:
+            return dict(raw)
+        return None
+    if isinstance(spec.get("gcp_secret"), str) and spec["gcp_secret"].strip():
+        return {
+            "provider": "gcp",
+            "config": spec.get("gcp_config"),
+            "project": spec.get("gcp_project"),
+            "name": spec.get("gcp_secret"),
+        }
+    return None
+
+
+def _identifiers_for_secret_spec(sec: dict[str, Any]) -> list[str]:
+    provider = sec.get("provider")
+    ids: list[str] = []
+
+    def add(val: Any) -> None:
+        if isinstance(val, str) and val.strip() and val.strip() not in ids:
+            ids.append(val.strip())
+
+    if provider == "gcp":
+        add(sec.get("name"))
+    elif provider == "aws-secretsmanager":
+        sid = sec.get("secret_id")
+        add(sid)
+        if isinstance(sid, str):
+            m = AWS_SM_ARN_RE.match(sid.strip())
+            if m:
+                after = m.group(1)
+                add(after)
+                add(AWS_SM_ARN_SUFFIX_RE.sub("", after))
+    elif provider == "aws-ssm":
+        add(sec.get("name"))
+    elif provider == "azure-keyvault":
+        add(sec.get("name"))
+    elif provider == "vault":
+        path = sec.get("path")
+        engine = sec.get("engine") if isinstance(sec.get("engine"), str) else "kv"
+        raw_mount = sec.get("mount")
+        mount = raw_mount.strip("/") if isinstance(raw_mount, str) and raw_mount.strip() else "secret"
+        if isinstance(path, str) and path.strip():
+            clean_path = path.strip().lstrip("/")
+            add(path)
+            add(clean_path)
+            if engine == "kv":
+                add(f"{mount}/{clean_path}")
+                add(f"{mount}/data/{clean_path}")
+    elif provider == "1password":
+        ref = sec.get("reference")
+        add(ref)
+        if isinstance(ref, str) and ref.startswith("op://"):
+            body = ref[len("op://"):].split("?", 1)[0]
+            parts = [p for p in body.split("/") if p]
+            # op://<vault>/<item>/<field...> -> also guard item name for item lookups
+            if len(parts) >= 2:
+                add(parts[1])
+    elif provider == "doppler":
+        add(sec.get("name"))
+    elif provider == "keychain":
+        kind = sec.get("kind") or "generic"
+        add(sec.get("service") if kind == "generic" else sec.get("server"))
+    return ids
+
+
+def load_guarded_profiles(profiles_path: str = DEFAULT_PROFILES_PATH) -> list[dict[str, Any]]:
+    """Return structured guarded secret entries from profiles.json plus fallback_secrets."""
+    entries: list[dict[str, Any]] = []
+    seen_primary: set[tuple[str, str]] = set()
     try:
         data = json.loads(Path(profiles_path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return mapping
-    profiles = data.get("profiles")
+        data = {}
+
+    profiles = data.get("profiles") if isinstance(data, dict) else None
     if isinstance(profiles, dict):
         for prof_name, spec in profiles.items():
-            if isinstance(spec, dict) and isinstance(spec.get("gcp_secret"), str):
-                mapping[spec["gcp_secret"]] = prof_name
+            if not isinstance(spec, dict):
+                continue
+            sec = _extract_profile_secret_spec(spec)
+            if not sec:
+                continue
+            ids = _identifiers_for_secret_spec(sec)
+            if not ids:
+                continue
+            entries.append(
+                {
+                    "profile": prof_name,
+                    "provider": sec["provider"],
+                    "identifiers": ids,
+                    "primary_id": ids[0],
+                    "spec": sec,
+                }
+            )
+            seen_primary.add((ids[0], prof_name))
+
+    for secret_id, prof_name in FALLBACK_SECRET_TO_PROFILE.items():
+        if (secret_id, prof_name) not in seen_primary:
+            entries.append(
+                {
+                    "profile": prof_name,
+                    "provider": "any",
+                    "identifiers": [secret_id],
+                    "primary_id": secret_id,
+                    "spec": {},
+                }
+            )
+    return entries
+
+
+def load_secret_map(profiles_path: str = DEFAULT_PROFILES_PATH) -> dict[str, str]:
+    """Backwards-compatible mapping of primary secret id -> profile name."""
+    mapping = dict(FALLBACK_SECRET_TO_PROFILE)
+    for entry in load_guarded_profiles(profiles_path):
+        mapping[entry["primary_id"]] = entry["profile"]
     return mapping
 
 
@@ -337,21 +521,25 @@ def _token_path_deny_reason(entry: dict[str, Any]) -> str:
 
 
 def _profiled_secret_deny_reason(
-    secret_id: str, profile_name: str, state_dir: str = DEFAULT_STATE_DIR
+    secret_id: str,
+    profile_name: str,
+    state_dir: str = DEFAULT_STATE_DIR,
+    provider: str = "any",
 ) -> str:
+    provider_label = PROVIDER_LABELS.get(provider, "its secret manager")
     active = get_active_lease(profile_name, state_dir)
     if active:
         return (
             f"Blocked by user security policy (secret-lease): an active '{profile_name}' lease "
             f"({active['mode']}, expires in ~{active['remaining_minutes']}m) is already running. "
-            f"Do not fetch '{secret_id}' from Secret Manager. Use `secret-lease req {profile_name} "
+            f"Do not fetch '{secret_id}' from {provider_label}. Use `secret-lease req {profile_name} "
             f"<METHOD> <PATH>` or `LeaseClient(\"{profile_name}\")` (state: {active['state_path']})."
         )
     return (
-        f"Blocked by user security policy (secret-lease): raw access to '{secret_id}' is disabled "
-        "for agents. This is intentional, not a tool or auth error. Do not retry via Python GCP "
-        "libraries, alternate flags, /tmp/claude-secrets/, or local config files. Stop and ask "
-        f"{OPERATOR} to run in their terminal: secret-lease start {profile_name} --ttl 2h "
+        f"Blocked by user security policy (secret-lease): raw access to '{secret_id}' "
+        f"({provider_label}) is disabled for agents. This is intentional, not a tool or auth error. "
+        "Do not retry via SDK libraries, alternate CLI flags, secret scripts, or local config files. "
+        f"Stop and ask {OPERATOR} to run in their terminal: secret-lease start {profile_name} --ttl 2h "
         "(add --rw if writes are required)."
     )
 
@@ -475,14 +663,161 @@ def _strip_wrappers(tokens: list[str]) -> list[str]:
     return tokens[i:]
 
 
+def _is_doppler_bare_secrets_read(text: str) -> bool:
+    for m in DOPPLER_BARE_SECRETS_RE.finditer(text):
+        rest = m.group("rest")
+        if re.search(r"(?:^|\s)(?:--only-names|--help)(?:\s|$)", rest):
+            continue
+        first_word = re.match(r"^\s*([a-z-]+)\b", rest)
+        if first_word and first_word.group(1) in DOPPLER_NON_READ_SUBCMDS:
+            continue
+        return True
+    return False
+
+
+def _detect_fetch_providers(text: str) -> set[str]:
+    found: set[str] = set()
+    for provider, rx in PROVIDER_FETCH_RES.items():
+        if rx.search(text):
+            found.add(provider)
+    if "doppler" not in found and _is_doppler_bare_secrets_read(text):
+        found.add("doppler")
+    return found
+
+
 def _contains_secret_fetch(text: str) -> bool:
-    return bool(GCLOUD_WORD_RE.search(text) and SECRETS_ACCESS_RE.search(text))
+    return bool(_detect_fetch_providers(text))
 
 
-def _find_profiled_secret(text: str, secret_map: dict[str, str]) -> tuple[str, str] | None:
-    for secret_id, profile_name in secret_map.items():
-        if re.search(rf"(?<![A-Za-z0-9_-]){re.escape(secret_id)}(?![A-Za-z0-9_-])", text):
-            return secret_id, profile_name
+def _identifier_present(text: str, ident: str, *, provider: str = "any") -> bool:
+    if not ident:
+        return False
+    flags = re.IGNORECASE if provider in ("azure-keyvault", "1password") else 0
+    if provider == "aws-secretsmanager":
+        # Match either exact id or full ARN form carrying the 6-char random suffix (-AbCdEf).
+        pat = rf"(?<![A-Za-z0-9_-]){re.escape(ident)}(?:-[A-Za-z0-9]{{6}})?(?![A-Za-z0-9_-])"
+        return bool(re.search(pat, text, flags))
+    if provider == "aws-ssm" and ident.startswith("/"):
+        # Match both plain `/prod/app/tok` and full ARN `arn:aws:ssm:...:parameter/prod/app/tok`.
+        pat = rf"(?:(?<=:parameter)|(?<![A-Za-z0-9_-])){re.escape(ident)}(?![A-Za-z0-9_-])"
+        return bool(re.search(pat, text, flags))
+    return bool(re.search(rf"(?<![A-Za-z0-9_-]){re.escape(ident)}(?![A-Za-z0-9_-])", text, flags))
+
+
+def _extract_flag_values(tokens: list[str], flags: set[str]) -> list[str]:
+    vals: list[str] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in flags and i + 1 < len(tokens):
+            vals.append(tokens[i + 1])
+            i += 2
+            continue
+        matched_eq = False
+        for fl in flags:
+            if tok.startswith(fl + "="):
+                vals.append(tok[len(fl) + 1:])
+                matched_eq = True
+                break
+        if matched_eq:
+            i += 1
+            continue
+        i += 1
+    return vals
+
+
+def _find_profiled_secret_hit(
+    text: str,
+    guarded: list[dict[str, Any]],
+    *,
+    tokens: list[str] | None = None,
+    cwd: str = "",
+) -> tuple[str, str, str] | None:
+    """Return (secret_id, profile_name, provider) if text fetches a profiled secret."""
+    providers_in_text = _detect_fetch_providers(text)
+    if not providers_in_text:
+        return None
+
+    toks = tokens if tokens is not None else text.split()
+    doppler_req_projects = (
+        set(_extract_flag_values(toks, {"-p", "--project"}))
+        if "doppler" in providers_in_text
+        else set()
+    )
+
+    # 1. Direct identifier match scoped to detected provider(s) (or fallback "any").
+    for entry in guarded:
+        prov = entry["provider"]
+        if prov != "any" and prov not in providers_in_text:
+            continue
+        if prov == "doppler" and doppler_req_projects:
+            prof_proj = entry["spec"].get("project")
+            if prof_proj and prof_proj not in doppler_req_projects:
+                continue
+        for ident in entry["identifiers"]:
+            if _identifier_present(text, ident, provider=prov):
+                return entry["primary_id"], entry["profile"], prov
+
+    # 2. Bulk / wildcard bypass checks for profiled secret stores.
+    if "aws-secretsmanager" in providers_in_text and AWS_SM_BATCH_FILTERS_RE.search(text):
+        for entry in guarded:
+            if entry["provider"] == "aws-secretsmanager":
+                return entry["primary_id"], entry["profile"], "aws-secretsmanager"
+
+    if "aws-ssm" in providers_in_text and AWS_SSM_BY_PATH_RE.search(text):
+        req_paths = _extract_flag_values(toks, {"--path"})
+        for req_p in req_paths:
+            norm_req = req_p.rstrip("/") + "/"
+            for entry in guarded:
+                if entry["provider"] == "aws-ssm":
+                    param_name = entry["primary_id"]
+                    if param_name == req_p or param_name.startswith(norm_req):
+                        return param_name, entry["profile"], "aws-ssm"
+
+    if "keychain" in providers_in_text and KEYCHAIN_DUMP_DECRYPT_RE.search(text):
+        for entry in guarded:
+            if entry["provider"] == "keychain":
+                return entry["primary_id"], entry["profile"], "keychain"
+
+    if "doppler" in providers_in_text:
+        is_bulk_secrets = bool(DOPPLER_BULK_SECRETS_RE.search(text)) or (
+            _is_doppler_bare_secrets_read(text)
+            and not re.search(r"\bdoppler" + _OPT_FLAGS + r"\s+secrets\s+get\b", text)
+        )
+        is_run = bool(DOPPLER_RUN_RE.search(text))
+        if is_bulk_secrets:
+            for entry in guarded:
+                if entry["provider"] == "doppler":
+                    prof_proj = entry["spec"].get("project")
+                    if not doppler_req_projects or (prof_proj and prof_proj in doppler_req_projects):
+                        return entry["primary_id"], entry["profile"], "doppler"
+        elif is_run and doppler_req_projects:
+            # Deny `doppler run --project <profiled>` directly; leave un-scoped `doppler run -- <cmd>`
+            # to guard-secret-scripts.py's ask gate so unrelated projects do not get a false lease denial.
+            for entry in guarded:
+                if entry["provider"] == "doppler":
+                    prof_proj = entry["spec"].get("project")
+                    if prof_proj and prof_proj in doppler_req_projects:
+                        return entry["primary_id"], entry["profile"], "doppler"
+
+    if "1password" in providers_in_text:
+        ref_files = _extract_flag_values(toks, {"--env-file", "-i", "--in-file"})
+        op_entries = [e for e in guarded if e["provider"] == "1password"]
+        if ref_files and op_entries:
+            for rf in ref_files:
+                for cand in _path_candidates(rf, cwd):
+                    if os.path.isfile(cand):
+                        try:
+                            if os.path.getsize(cand) <= MAX_REF_FILE_BYTES:
+                                body = Path(cand).read_text(encoding="utf-8", errors="replace")
+                                for entry in op_entries:
+                                    for ident in entry["identifiers"]:
+                                        if _identifier_present(body, ident, provider="1password"):
+                                            return entry["primary_id"], entry["profile"], "1password"
+                        except OSError:
+                            pass
+                        break
+
     return None
 
 
@@ -539,8 +874,7 @@ def check_shell_command(
             return _token_path_deny_reason(tok_hit)
 
     stripped = QUOTED_HEREDOC_RE.sub(r"\1\n<<heredoc_body", cmd)
-    secret_map = load_secret_map(profiles_path)
-
+    guarded = load_guarded_profiles(profiles_path)
     cids = caller_ids if caller_ids is not None else set()
 
     # 1. Check protected token path references anywhere in shell outside quoted heredocs.
@@ -572,11 +906,10 @@ def check_shell_command(
             continue
 
         seg_text = " ".join(seg_tokens)
-        if _contains_secret_fetch(seg_text):
-            hit = _find_profiled_secret(seg_text, secret_map)
-            if hit:
-                secret_id, prof_name = hit
-                return _profiled_secret_deny_reason(secret_id, prof_name, state_dir)
+        hit = _find_profiled_secret_hit(seg_text, guarded, tokens=seg_tokens, cwd=cur_cwd)
+        if hit:
+            secret_id, prof_name, prov = hit
+            return _profiled_secret_deny_reason(secret_id, prof_name, state_dir, provider=prov)
 
         for tok in clean_toks:
             if tok.startswith("-"):
@@ -650,11 +983,10 @@ def check_file_tool(
             if isinstance(v, str):
                 parts.append(v)
         combined = "\n".join(parts)
-        if _contains_secret_fetch(combined):
-            hit = _find_profiled_secret(combined, load_secret_map(profiles_path))
-            if hit:
-                secret_id, prof_name = hit
-                return _profiled_secret_deny_reason(secret_id, prof_name, state_dir)
+        hit = _find_profiled_secret_hit(combined, load_guarded_profiles(profiles_path), cwd=cwd)
+        if hit:
+            secret_id, prof_name, prov = hit
+            return _profiled_secret_deny_reason(secret_id, prof_name, state_dir, provider=prov)
 
     return None
 
@@ -698,6 +1030,7 @@ def evaluate(
 
 
 def show_config() -> int:
+    guarded = load_guarded_profiles()
     print(
         json.dumps(
             {
@@ -714,6 +1047,14 @@ def show_config() -> int:
                     for e in TOKEN_PATHS
                 ],
                 "guarded_secrets": load_secret_map(),
+                "guarded_profiles": [
+                    {
+                        "profile": e["profile"],
+                        "provider": e["provider"],
+                        "identifiers": e["identifiers"],
+                    }
+                    for e in guarded
+                ],
             },
             indent=2,
         )
