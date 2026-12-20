@@ -13,12 +13,18 @@ Each tool folder contains its own source, README, and LICENSE file.
 
 | Tool | Description | Download |
 | --- | --- | --- |
+| **Agent security** |  |  |
+| [secret-guards](https://github.com/echochamber/tools/tree/main/secret-guards) | PreToolUse hooks that gate secret scripts and enforce secret-lease. | [secret-guards.zip](https://github.com/echochamber/tools/releases/download/secret-guards-latest/secret-guards.zip) |
+| **Agent workflows** |  |  |
 | [agent-telemetry](https://github.com/echochamber/tools/tree/main/agent-telemetry) | Local OTLP receiver and SQLite CLI for agent token and skill costs. | [agent-telemetry.zip](https://github.com/echochamber/tools/releases/download/agent-telemetry-latest/agent-telemetry.zip) |
 | [chatlog](https://github.com/echochamber/tools/tree/main/chatlog) | Local session log search CLI for Claude Code, Codex, and Antigravity. | [chatlog.zip](https://github.com/echochamber/tools/releases/download/chatlog-latest/chatlog.zip) |
-| [janitor](https://github.com/echochamber/tools/tree/main/janitor) | Scheduled age-based macOS file pruner driven by JSON rules. | [janitor.zip](https://github.com/echochamber/tools/releases/download/janitor-latest/janitor.zip) |
 | [publish-tool](https://github.com/echochamber/tools/tree/main/publish-tool) | TUI and CLI to publish opt-in tools to a public GitHub monorepo. | [publish-tool.zip](https://github.com/echochamber/tools/releases/download/publish-tool-latest/publish-tool.zip) |
+| **macOS & UI** |  |  |
+| [janitor](https://github.com/echochamber/tools/tree/main/janitor) | Scheduled age-based macOS file pruner driven by JSON rules. | [janitor.zip](https://github.com/echochamber/tools/releases/download/janitor-latest/janitor.zip) |
 | [shrink-video](https://github.com/echochamber/tools/tree/main/shrink-video) | Shrinks new macOS screen recordings into smaller H.264 MP4s automatically. | [shrink-video.zip](https://github.com/echochamber/tools/releases/download/shrink-video-latest/shrink-video.zip) |
 | [wireframe](https://github.com/echochamber/tools/tree/main/wireframe) | Renders live web pages as gray-box wireframe PNGs with proposed placeholders. | [wireframe.zip](https://github.com/echochamber/tools/releases/download/wireframe-latest/wireframe.zip) |
+| **Other** |  |  |
+| [secret-lease](https://github.com/echochamber/tools/tree/main/secret-lease) | Human-minted, time-bounded local HTTP credential proxy for coding agents. | [secret-lease.zip](https://github.com/echochamber/tools/releases/download/secret-lease-latest/secret-lease.zip) |
 
 ## How releases work
 

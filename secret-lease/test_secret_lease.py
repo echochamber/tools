@@ -1,0 +1,628 @@
+#!/usr/bin/env python3
+"""Unit tests for secret-lease proxy server, client library, and daemon handoff."""
+
+from __future__ import annotations
+
+import base64
+import http.client
+import http.server
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+import urllib.parse
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+SECRET_LEASE_BIN = HERE / "secret-lease"
+
+
+def load_secret_lease_module():
+    loader = importlib.machinery.SourceFileLoader("secret_lease_mod", str(SECRET_LEASE_BIN))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+sl = load_secret_lease_module()
+sys.path.insert(0, str(HERE))
+import secret_lease_client as slc  # noqa: E402
+
+
+DUMMY_SECRET = "dummy-bot-token+abc/xyz=123"
+
+
+class StubUpstream:
+    """Local plain HTTP server acting as the upstream API for tests."""
+
+    def __init__(self) -> None:
+        self.received: list[dict] = []
+        self.channel_guilds = {"222": "111", "333": "999"}
+        parent = self
+
+        class StubHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                return
+
+            def _handle(self, method: str) -> None:
+                length = int(self.headers.get("Content-Length") or "0")
+                body = self.rfile.read(length) if length > 0 else b""
+                parent.received.append(
+                    {
+                        "method": method,
+                        "path": self.path,
+                        "headers": {k.lower(): v for k, v in self.headers.items()},
+                        "body": body,
+                    }
+                )
+
+                if self.path == "/api/v10/redirect":
+                    self.send_response(302)
+                    self.send_header("Location", "https://evil.example/steal")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+
+                if self.path == "/api/v10/echo-secret":
+                    url_enc = urllib.parse.quote(DUMMY_SECRET, safe="")
+                    b64 = base64.b64encode(DUMMY_SECRET.encode("utf-8")).decode("ascii")
+                    payload = json.dumps(
+                        {"raw": DUMMY_SECRET, "url": url_enc, "b64": b64}
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("X-Upstream-Leak", f"token={DUMMY_SECRET}")
+                    self.send_header("Set-Cookie", "session=bad")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+
+                if method == "GET" and self.path.startswith("/api/v10/channels/"):
+                    cid = self.path.rsplit("/", 1)[-1]
+                    if cid in parent.channel_guilds:
+                        payload = json.dumps(
+                            {"id": cid, "guild_id": parent.channel_guilds[cid]}
+                        ).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(payload)))
+                        self.end_headers()
+                        self.wfile.write(payload)
+                        return
+
+                payload = json.dumps({"ok": True, "method": method, "path": self.path}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                if method != "HEAD":
+                    self.wfile.write(payload)
+
+            def do_GET(self) -> None:
+                self._handle("GET")
+
+            def do_HEAD(self) -> None:
+                self._handle("HEAD")
+
+            def do_POST(self) -> None:
+                self._handle("POST")
+
+            def do_PUT(self) -> None:
+                self._handle("PUT")
+
+            def do_PATCH(self) -> None:
+                self._handle("PATCH")
+
+            def do_DELETE(self) -> None:
+                self._handle("DELETE")
+
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), StubHandler)
+        self.httpd.daemon_threads = True
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def close(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+    def connection_factory(self, host: str, port: int) -> http.client.HTTPConnection:
+        return http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+
+
+class SecretLeaseTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_dir = self.tmp.name
+        self.stub = StubUpstream()
+        self.profile = {
+            "kind": "discord",
+            "gcp_config": "default",
+            "gcp_project": "example-project",
+            "gcp_secret": "demo-bot-token",
+            "upstream": "https://discord.com",
+            "allowed_path_prefixes": ["/api/v10/"],
+            "auth_header": "Authorization",
+            "auth_value_template": "Bot {secret}",
+            "default_ttl": "2h",
+            "max_ttl": "4h",
+        }
+        self._servers: list[tuple[sl.LeaseServer, threading.Thread]] = []
+
+    def tearDown(self) -> None:
+        for srv, t in self._servers:
+            srv.request_shutdown()
+            t.join(timeout=3)
+        self.stub.close()
+        self.tmp.cleanup()
+
+    def _start_server(
+        self, mode: str = "ro", ttl_seconds: int = 120, guild: str | None = None
+    ) -> sl.LeaseServer:
+        srv = sl.LeaseServer(
+            profile_name="demobot",
+            profile=self.profile,
+            secret=DUMMY_SECRET,
+            mode=mode,
+            ttl_seconds=ttl_seconds,
+            state_dir=self.state_dir,
+            guild=guild,
+            connection_factory=self.stub.connection_factory,
+        )
+        t = threading.Thread(target=srv.serve, daemon=True)
+        t.start()
+        self._servers.append((srv, t))
+        return srv
+
+    def _raw_request(
+        self,
+        srv: sl.LeaseServer,
+        method: str,
+        path: str,
+        *,
+        headers: dict[str, str] | None = None,
+        body: bytes | None = None,
+    ) -> tuple[int, dict[str, str], bytes]:
+        hdrs = {
+            "Host": f"127.0.0.1:{srv.port}",
+            "X-Secret-Lease": srv.lease_token,
+        }
+        if headers is not None:
+            hdrs = dict(headers)
+        conn = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=10)
+        try:
+            conn.request(method, path, body=body, headers=hdrs)
+            resp = conn.getresponse()
+            data = b"" if method == "HEAD" else resp.read()
+            return resp.status, {k.lower(): v for k, v in resp.getheaders()}, data
+        finally:
+            conn.close()
+
+    def test_ro_get_injects_auth_and_strips_caller_auth(self) -> None:
+        srv = self._start_server(mode="ro")
+        status, _, data = self._raw_request(
+            srv,
+            "GET",
+            "/api/v10/users/@me?with_counts=true",
+            headers={
+                "Host": f"127.0.0.1:{srv.port}",
+                "X-Secret-Lease": srv.lease_token,
+                "Authorization": "Bot spoofed",
+                "Cookie": "secret=1",
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(data)["path"], "/api/v10/users/@me?with_counts=true")
+        fwd = self.stub.received[-1]["headers"]
+        self.assertEqual(fwd["authorization"], f"Bot {DUMMY_SECRET}")
+        self.assertEqual(fwd["host"], "discord.com")
+        self.assertEqual(fwd["user-agent"], "secret-lease/1.0")
+        self.assertNotIn("x-secret-lease", fwd)
+        self.assertNotIn("cookie", fwd)
+
+    def test_ro_blocks_writes_and_rw_allows_them(self) -> None:
+        ro = self._start_server(mode="ro")
+        for method in ("POST", "PUT", "PATCH", "DELETE"):
+            status, _, data = self._raw_request(ro, method, "/api/v10/channels/222/messages", body=b"{}")
+            self.assertEqual(status, 403)
+            err = json.loads(data)
+            self.assertEqual(err["error"], "write_blocked_by_ro_lease")
+            self.assertIn("secret-lease start demobot --rw", err["message"])
+        ro.request_shutdown()
+
+        rw = self._start_server(mode="rw")
+        for method in ("POST", "PUT", "PATCH", "DELETE"):
+            status, _, _ = self._raw_request(rw, method, "/api/v10/channels/222/messages", body=b"{}")
+            self.assertEqual(status, 200)
+
+    def test_discord_guild_write_scoping(self) -> None:
+        srv = self._start_server(mode="rw", guild="111")
+
+        # Allowed guild direct write
+        st, _, _ = self._raw_request(srv, "PATCH", "/api/v10/guilds/111/channels", body=b"{}")
+        self.assertEqual(st, 200)
+
+        # Allowed channel write via upstream guild lookup (cached after first)
+        st, _, _ = self._raw_request(srv, "POST", "/api/v10/channels/222/messages", body=b"{}")
+        self.assertEqual(st, 200)
+
+        # Denied different guild
+        st, _, data = self._raw_request(srv, "PATCH", "/api/v10/guilds/999/channels", body=b"{}")
+        self.assertEqual(st, 403)
+        self.assertEqual(json.loads(data)["error"], "write_outside_guild_scope")
+
+        # Denied channel in another guild
+        st, _, data = self._raw_request(srv, "POST", "/api/v10/channels/333/messages", body=b"{}")
+        self.assertEqual(st, 403)
+        self.assertEqual(json.loads(data)["error"], "write_outside_guild_scope")
+
+        # Denied unrelated write path
+        st, _, data = self._raw_request(srv, "POST", "/api/v10/webhooks/1/2", body=b"{}")
+        self.assertEqual(st, 403)
+        self.assertEqual(json.loads(data)["error"], "write_outside_guild_scope")
+
+        # GET remains allowed on any valid prefix
+        st, _, _ = self._raw_request(srv, "GET", "/api/v10/channels/333")
+        self.assertEqual(st, 200)
+
+    def test_header_defenses(self) -> None:
+        srv = self._start_server(mode="ro")
+
+        # Wrong Host
+        st, _, _ = self._raw_request(
+            srv,
+            "GET",
+            "/api/v10/users/@me",
+            headers={"Host": f"evil.local:{srv.port}", "X-Secret-Lease": srv.lease_token},
+        )
+        self.assertEqual(st, 403)
+
+        # Wrong / missing lease token
+        st, _, _ = self._raw_request(
+            srv,
+            "GET",
+            "/api/v10/users/@me",
+            headers={"Host": f"127.0.0.1:{srv.port}", "X-Secret-Lease": "wrong"},
+        )
+        self.assertEqual(st, 403)
+
+        # Browser CSRF headers
+        for hdr in ("Origin", "Referer", "Sec-Fetch-Site", "Sec-Fetch-Mode", "Sec-Fetch-Dest"):
+            st, _, _ = self._raw_request(
+                srv,
+                "GET",
+                "/api/v10/users/@me",
+                headers={
+                    "Host": f"127.0.0.1:{srv.port}",
+                    "X-Secret-Lease": srv.lease_token,
+                    hdr: "https://evil.example",
+                },
+            )
+            self.assertEqual(st, 403, f"expected 403 for header {hdr}")
+
+    def test_path_defenses(self) -> None:
+        srv = self._start_server(mode="ro")
+        bad_paths = [
+            "/api/v10/../oauth2/token",
+            "/api/v10/%2e%2e/oauth2/token",
+            "/api/v10/%2f/users",
+            "//discord.com/api/v10/users/@me",
+            "/api/v10//users/@me",
+            "https://evil.com/api/v10/users/@me",
+            "/oauth2/authorize",
+            "/api/v10/users\\@me",
+        ]
+        for bad in bad_paths:
+            st, _, _ = self._raw_request(srv, "GET", bad)
+            self.assertEqual(st, 403, f"expected 403 for path {bad}")
+
+    def test_redirect_not_followed(self) -> None:
+        srv = self._start_server(mode="ro")
+        st, hdrs, _ = self._raw_request(srv, "GET", "/api/v10/redirect")
+        self.assertEqual(st, 302)
+        self.assertEqual(hdrs.get("location"), "https://evil.example/steal")
+        self.assertEqual(len(self.stub.received), 1)
+
+    def test_response_and_audit_scrubbing(self) -> None:
+        srv = self._start_server(mode="ro")
+        st, hdrs, data = self._raw_request(srv, "GET", "/api/v10/echo-secret")
+        self.assertEqual(st, 200)
+        self.assertNotIn(DUMMY_SECRET.encode("utf-8"), data)
+        self.assertNotIn(urllib.parse.quote(DUMMY_SECRET, safe="").encode("utf-8"), data)
+        self.assertNotIn(base64.b64encode(DUMMY_SECRET.encode("utf-8")), data)
+        self.assertEqual(int(hdrs["content-length"]), len(data))
+        self.assertEqual(hdrs.get("x-upstream-leak"), "token=[REDACTED_SECRET]")
+        self.assertNotIn("set-cookie", hdrs)
+
+        # The proxy writes the audit line after it has sent the response, so wait for it.
+        audit_path = Path(self.state_dir) / "audit.jsonl"
+        deadline = time.monotonic() + 5.0
+        audit_text = ""
+        while time.monotonic() < deadline:
+            audit_text = audit_path.read_text(encoding="utf-8") if audit_path.is_file() else ""
+            if "/api/v10/echo-secret" in audit_text:
+                break
+            time.sleep(0.02)
+        self.assertNotIn(DUMMY_SECRET, audit_text)
+        self.assertIn("/api/v10/echo-secret", audit_text)
+
+    def test_ttl_expiry_and_cleanup(self) -> None:
+        srv = self._start_server(mode="ro", ttl_seconds=1)
+        state_file = Path(self.state_dir) / "demobot.json"
+        self.assertTrue(state_file.is_file())
+        time.sleep(1.25)
+        # Either proxy already shut down or responds 410 if timer hasn't closed socket yet.
+        try:
+            st, _, _ = self._raw_request(srv, "GET", "/api/v10/users/@me")
+            self.assertEqual(st, 410)
+        except OSError:
+            pass
+        time.sleep(0.2)
+        self.assertFalse(state_file.exists())
+
+    def test_client_library(self) -> None:
+        missing = slc.LeaseClient("missing", state_dir=self.state_dir)
+        with self.assertRaises(slc.LeaseUnavailableError):
+            missing.get("/api/v10/users/@me")
+
+        self._start_server(mode="ro")
+        client = slc.LeaseClient("demobot", state_dir=self.state_dir)
+        resp = client.get("/api/v10/users/@me")
+        self.assertEqual(resp.status, 200)
+        self.assertTrue(resp.json()["ok"])
+
+        with self.assertRaises(slc.LeaseDeniedError) as ctx:
+            client.post("/api/v10/channels/222/messages", json_body={"content": "hi"})
+        self.assertIn("secret-lease start demobot --rw", str(ctx.exception))
+
+    def test_serve_subprocess_pipe_no_env_leak(self) -> None:
+        canary = "CANARY_SUBPROC_SECRET_98765"
+        proc = subprocess.Popen(
+            ["/usr/bin/python3", "-I", str(SECRET_LEASE_BIN), "_serve"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+            close_fds=True,
+        )
+        try:
+            assert proc.stdin is not None and proc.stdout is not None
+            payload = {
+                "profile_name": "demobot",
+                "profile": self.profile,
+                "secret": canary,
+                "mode": "ro",
+                "ttl_seconds": 30,
+                "state_dir": self.state_dir,
+                "guild": None,
+            }
+            proc.stdin.write((json.dumps(payload) + "\n").encode("utf-8"))
+            proc.stdin.flush()
+            proc.stdin.close()
+
+            ready_line = proc.stdout.readline().decode("utf-8").strip()
+            ready = json.loads(ready_line)
+            self.assertTrue(ready["ok"])
+            self.assertTrue((Path(self.state_dir) / "demobot.json").is_file())
+
+            ps_out = subprocess.run(
+                ["/bin/ps", "eww", "-p", str(proc.pid)],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+            self.assertNotIn(canary, ps_out)
+
+            st_text = Path(self.state_dir, "demobot.json").read_text(encoding="utf-8")
+            self.assertNotIn(canary, st_text)
+
+            # Ensure _serve stays alive after closing stdin and redirecting stdio to /dev/null.
+            time.sleep(0.15)
+            self.assertIsNone(proc.poll())
+            client = slc.LeaseClient("demobot", state_dir=self.state_dir)
+            with self.assertRaises(slc.LeaseDeniedError):
+                client.post("/api/v10/users/@me", json_body={})
+        finally:
+            if proc.stdout is not None:
+                proc.stdout.close()
+            if proc.stderr is not None:
+                proc.stderr.close()
+            try:
+                os.kill(proc.pid, signal.SIGTERM)
+            except OSError:
+                pass
+            proc.wait(timeout=5)
+
+
+    def test_session_scoping_written_to_state_and_cli_flags(self) -> None:
+        args1 = sl.build_parser().parse_args(["start", "demobot", "--session", "5463d1e5"])
+        self.assertEqual(args1.session, "5463d1e5")
+        args2 = sl.build_parser().parse_args(["start", "demobot", "--agent", "71721853-848f"])
+        self.assertEqual(args2.session, "71721853-848f")
+
+        srv = sl.LeaseServer(
+            profile_name="demobot",
+            profile=self.profile,
+            secret=DUMMY_SECRET,
+            mode="ro",
+            ttl_seconds=60,
+            state_dir=self.state_dir,
+            session="5463d1e5-0b6c",
+            connection_factory=self.stub.connection_factory,
+        )
+        t = threading.Thread(target=srv.serve, daemon=True)
+        t.start()
+        self._servers.append((srv, t))
+        state = json.loads((Path(self.state_dir) / "demobot.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["session"], "5463d1e5-0b6c")
+
+    def test_operator_name_appears_in_denials(self) -> None:
+        srv = sl.LeaseServer(
+            profile_name="demobot",
+            profile=self.profile,
+            secret=DUMMY_SECRET,
+            mode="ro",
+            ttl_seconds=60,
+            state_dir=self.state_dir,
+            connection_factory=self.stub.connection_factory,
+            operator="alex",
+        )
+        t = threading.Thread(target=srv.serve, daemon=True)
+        t.start()
+        self._servers.append((srv, t))
+        _, _, data = self._raw_request(srv, "POST", "/api/v10/channels/222/messages", body=b"{}")
+        self.assertIn("Stop and ask alex to run in their terminal", json.loads(data)["message"])
+
+        self.assertEqual(sl.operator_name({"operator": " alex "}), "alex")
+        self.assertEqual(sl.operator_name({}), "the user")
+        self.assertEqual(sl.operator_name(None), "the user")
+
+        client = slc.LeaseClient("missing", state_dir=self.state_dir, operator="alex")
+        with self.assertRaises(slc.LeaseUnavailableError) as ctx:
+            client.get("/api/v10/users/@me")
+        self.assertIn("Ask alex to run: secret-lease start missing", str(ctx.exception))
+
+    def test_profiles_config_lookup(self) -> None:
+        user_path = os.path.join(self.state_dir, "user", "profiles.json")
+        empty_dir = os.path.join(self.state_dir, "empty")
+        os.makedirs(empty_dir)
+        self.assertEqual(sl.resolve_profiles_path(empty_dir, user_path), user_path)
+
+        sibling = Path(empty_dir) / "profiles.json"
+        sibling.write_text(json.dumps({"operator": "alex", "profiles": {}}), encoding="utf-8")
+        self.assertEqual(sl.resolve_profiles_path(empty_dir, user_path), str(sibling))
+        self.assertEqual(slc.load_operator(str(sibling)), "alex")
+        self.assertEqual(slc.load_operator(user_path), "the user")
+
+        with self.assertRaises(ValueError) as ctx:
+            sl.load_profiles(user_path)
+        self.assertIn("profiles.example.json", str(ctx.exception))
+
+    def test_agent_env_blocks_start_and_stop(self) -> None:
+        self.assertIsNone(sl.detect_agent_env({}))
+        self.assertIsNone(sl.detect_agent_env({"PASEO_WORKSPACE_ID": "ws-123", "CLAUDECODE": "  "}))
+        for var in sl.AGENT_ENV_VARS:
+            self.assertEqual(sl.detect_agent_env({var: "1"}), var)
+
+        # Subprocess check: indirect invocation from an agent environment is blocked by the CLI itself.
+        for subcmd in (["start", "demobot"], ["stop", "demobot"], ["stop", "--all"]):
+            env = {k: v for k, v in os.environ.items() if k not in sl.AGENT_ENV_VARS}
+            env["CLAUDECODE"] = "1"
+            proc = subprocess.run(
+                ["/usr/bin/python3", "-I", str(SECRET_LEASE_BIN), *subcmd],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(proc.returncode, 2, f"expected rc=2 for {subcmd}: {proc.stderr}")
+            self.assertIn("human-only", proc.stderr)
+            self.assertIn("CLAUDECODE", proc.stderr)
+
+    def test_session_scoping_enforced_in_proxy_client_and_req(self) -> None:
+        srv = sl.LeaseServer(
+            profile_name="demobot",
+            profile=self.profile,
+            secret=DUMMY_SECRET,
+            mode="ro",
+            ttl_seconds=60,
+            state_dir=self.state_dir,
+            session="5463d1e5-0b6c",
+            operator="alex",
+            connection_factory=self.stub.connection_factory,
+        )
+        t = threading.Thread(target=srv.serve, daemon=True)
+        t.start()
+        self._servers.append((srv, t))
+
+        # 1. Proxy rejects mismatched X-Secret-Lease-Session and allows matching/omitted header.
+        st, _, data = self._raw_request(
+            srv,
+            "GET",
+            "/api/v10/users/@me",
+            headers={
+                "Host": f"127.0.0.1:{srv.port}",
+                "X-Secret-Lease": srv.lease_token,
+                "X-Secret-Lease-Session": "deadbeef-9999",
+            },
+        )
+        self.assertEqual(st, 403)
+        self.assertEqual(json.loads(data)["error"], "session_scope_mismatch")
+        self.assertIn("ask alex", json.loads(data)["message"])
+
+        st, _, _ = self._raw_request(
+            srv,
+            "GET",
+            "/api/v10/users/@me",
+            headers={
+                "Host": f"127.0.0.1:{srv.port}",
+                "X-Secret-Lease": srv.lease_token,
+                "X-Secret-Lease-Session": "5463d1e5-0b6c-extra",
+            },
+        )
+        self.assertEqual(st, 200)
+        # Session header must never leak upstream.
+        self.assertNotIn("x-secret-lease-session", self.stub.received[-1]["headers"])
+
+        # Omitted header (e.g. human terminal or standalone harness) still succeeds.
+        st, _, _ = self._raw_request(srv, "GET", "/api/v10/users/@me")
+        self.assertEqual(st, 200)
+
+        # 2. LeaseClient enforces session scope via PASEO_AGENT_ID / CODEX_THREAD_ID.
+        client = slc.LeaseClient("demobot", state_dir=self.state_dir, operator="alex")
+        with mock.patch.dict(os.environ, {"PASEO_AGENT_ID": "deadbeef-1111"}, clear=True):
+            with self.assertRaises(slc.LeaseDeniedError) as ctx:
+                client.get("/api/v10/users/@me")
+            self.assertIn("scoped to session '5463d1e5-0b6c'", str(ctx.exception))
+
+        with mock.patch.dict(os.environ, {"PASEO_AGENT_ID": "5463d1e5-0b6c"}, clear=True):
+            resp = client.get("/api/v10/users/@me")
+            self.assertEqual(resp.status, 200)
+            self.assertNotIn("x-secret-lease-session", self.stub.received[-1]["headers"])
+
+        with mock.patch.dict(os.environ, {}, clear=True):
+            resp = client.get("/api/v10/users/@me")
+            self.assertEqual(resp.status, 200)
+
+        # 3. cmd_req enforces session scope locally before connecting.
+        profiles_file = Path(self.state_dir) / "profiles.json"
+        profiles_file.write_text(
+            json.dumps({"operator": "alex", "profiles": {"demobot": self.profile}}),
+            encoding="utf-8",
+        )
+        req_args = sl.build_parser().parse_args(["req", "demobot", "GET", "/api/v10/users/@me"])
+        with mock.patch.object(sl, "DEFAULT_PROFILES_PATH", str(profiles_file)), \
+             mock.patch.object(sl, "DEFAULT_STATE_DIR", self.state_dir), \
+             mock.patch.object(sl, "is_pid_secret_lease", return_value=True):
+            with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "other-session-1"}, clear=True):
+                stderr_buf = io.StringIO()
+                with mock.patch.object(sys, "stderr", stderr_buf):
+                    rc = sl.cmd_req(req_args)
+                self.assertEqual(rc, 2)
+                self.assertIn("scoped to session '5463d1e5-0b6c'", stderr_buf.getvalue())
+
+            with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "5463d1e5-0b6c"}, clear=True):
+                stdout_buf = io.BytesIO()
+                fake_stdout = mock.Mock(buffer=stdout_buf)
+                with mock.patch.object(sys, "stdout", fake_stdout):
+                    rc = sl.cmd_req(req_args)
+                self.assertEqual(rc, 0)
+                self.assertTrue(json.loads(stdout_buf.getvalue().decode("utf-8"))["ok"])
+
+
+if __name__ == "__main__":
+    unittest.main()

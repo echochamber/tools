@@ -1,0 +1,33 @@
+{
+  "_about": "Copy to profiles.json beside secret-lease, or to ~/.config/secret-lease/profiles.json, and edit. Keys starting with _ are ignored.",
+  "version": 1,
+  "operator": "your-name",
+  "gcloud_bin": "/absolute/path/to/google-cloud-sdk/bin/gcloud",
+  "profiles": {
+    "example-bot": {
+      "kind": "discord",
+      "gcp_config": "default",
+      "gcp_project": "example-project",
+      "gcp_secret": "example-bot-token",
+      "upstream": "https://discord.com",
+      "allowed_path_prefixes": ["/api/v10/"],
+      "auth_header": "Authorization",
+      "auth_value_template": "Bot {secret}",
+      "default_ttl": "2h",
+      "max_ttl": "4h",
+      "description": "Example Discord bot token"
+    },
+    "example-api": {
+      "gcp_config": "default",
+      "gcp_project": "example-project",
+      "gcp_secret": "example-api-key",
+      "upstream": "https://api.example.com",
+      "allowed_path_prefixes": ["/v1/"],
+      "auth_header": "Authorization",
+      "auth_value_template": "Bearer {secret}",
+      "default_ttl": "1h",
+      "max_ttl": "2h",
+      "description": "Example bearer-token API"
+    }
+  }
+}
