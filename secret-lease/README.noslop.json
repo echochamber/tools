@@ -1,0 +1,254 @@
+{
+  "type": "readme",
+  "name": "secret-lease",
+  "what": "A human-minted, time-bounded local HTTP reverse proxy that injects API tokens for coding agents without exposing raw secrets.",
+  "for": "Use this when a local coding agent needs repeated HTTP API calls using a token kept in a secret manager.",
+  "agents": "AGENTS.md",
+  "elsewhere": [
+    {
+      "if": "You need PreToolUse hooks that block agents from fetching secrets directly",
+      "go": "see [secret-guards](https://github.com/echochamber/tools/tree/main/secret-guards)."
+    },
+    {
+      "if": "You need per-command approval for non-HTTP secrets like database passwords",
+      "go": "use `guard-secret-scripts.py` in [secret-guards](https://github.com/echochamber/tools/tree/main/secret-guards)."
+    }
+  ],
+  "visitors": [
+    {
+      "who": "a developer letting Claude Code or Codex call an authenticated API without pasting a token into chat",
+      "stays": true
+    },
+    {
+      "who": "a user checking which secret managers work with secret-lease",
+      "stays": true
+    },
+    {
+      "who": "someone looking for an IAM role broker for AWS or GCP CLI commands",
+      "stays": false
+    }
+  ],
+  "questions": [
+    {
+      "q": "How do you start a read-only lease versus a write-enabled lease?",
+      "a": "Run secret-lease start <profile> --ttl 2h for read-only, or add --rw to allow writes."
+    },
+    {
+      "q": "Where does secret-lease read its profile configuration?",
+      "a": "profiles.json beside the script, or ~/.config/secret-lease/profiles.json."
+    },
+    {
+      "q": "How does a Python script call an active lease?",
+      "a": "Import LeaseClient from secret_lease_client.py and call api.get(...) or api.post(...)."
+    },
+    {
+      "q": "Where is the full list of secret manager fields and security details?",
+      "a": "In AGENTS.md."
+    }
+  ],
+  "sections": [
+    {
+      "id": "how",
+      "heading": "How a lease works",
+      "lead": "You mint a timed lease in your terminal; agents call localhost and never see the secret.",
+      "blocks": [
+        {
+          "type": "steps",
+          "items": [
+            {
+              "do": "Mint a lease in your terminal",
+              "detail": "`secret-lease start` fetches the token once using a pinned CLI binary and a minimal allowlisted environment."
+            },
+            {
+              "do": "Hand off over a stdin pipe",
+              "detail": "The token lives only in memory inside an isolated `/usr/bin/python3 -I` proxy on `127.0.0.1`."
+            },
+            {
+              "do": "Agents call the local proxy",
+              "detail": "The proxy injects auth headers, enforces read-only by default, pins the upstream origin, and scrubs responses."
+            }
+          ]
+        },
+        {
+          "type": "note",
+          "text": "Pair this tool with `guard-secret-lease.py` from `secret-guards` so agents cannot run `start` or fetch leased secrets directly."
+        }
+      ]
+    },
+    {
+      "id": "setup",
+      "heading": "Configure profiles and backends",
+      "lead": "Copy the example config, pin each secret-manager CLI path, and lock the folder against agent edits.",
+      "blocks": [
+        {
+          "type": "steps",
+          "items": [
+            {
+              "do": "Create profiles.json",
+              "detail": "Copy [profiles.example.json](profiles.example.json) beside `secret-lease` or to `~/.config/secret-lease/profiles.json`."
+            },
+            {
+              "do": "Put secret-lease on PATH",
+              "detail": "Symlink `secret-lease` into `~/.local/bin/secret-lease`; it resolves symlinks when locating sibling config."
+            },
+            {
+              "do": "Lock the files",
+              "detail": "On macOS, run `chflags -R uchg <folder>` so agents cannot alter profiles or upstream hosts."
+            }
+          ]
+        },
+        {
+          "type": "table",
+          "columns": [
+            "Provider",
+            "CLI",
+            "Notes"
+          ],
+          "groups": [
+            {
+              "name": "Cloud secret managers",
+              "rows": [
+                [
+                  "`gcp`",
+                  "`gcloud`",
+                  "Google Cloud Secret Manager; legacy `gcp_*` keys still work"
+                ],
+                [
+                  "`aws-secretsmanager`",
+                  "`aws`",
+                  "AWS Secrets Manager; supports `json_key` extraction"
+                ],
+                [
+                  "`aws-ssm`",
+                  "`aws`",
+                  "AWS SSM Parameter Store with decryption"
+                ],
+                [
+                  "`azure-keyvault`",
+                  "`az`",
+                  "Azure Key Vault secret lookup"
+                ]
+              ]
+            },
+            {
+              "name": "Vault, SaaS, and local",
+              "rows": [
+                [
+                  "`vault`",
+                  "`vault` or `bao`",
+                  "HashiCorp Vault and OpenBao (KV or raw engine)"
+                ],
+                [
+                  "`1password`",
+                  "`op`",
+                  "1Password `op://` references with caching disabled"
+                ],
+                [
+                  "`doppler`",
+                  "`doppler`",
+                  "Doppler project and config secret lookup"
+                ],
+                [
+                  "`keychain`",
+                  "`/usr/bin/security`",
+                  "macOS Keychain generic and internet passwords"
+                ]
+              ]
+            }
+          ]
+        },
+        {
+          "type": "note",
+          "text": "See [AGENTS.md](AGENTS.md) for every backend key, env allowlist rule, and auth-flow caveat."
+        }
+      ]
+    },
+    {
+      "id": "commands",
+      "heading": "Mint leases and send requests",
+      "lead": "Humans run `start` and `stop`; agents run `status`, `profiles`, `req`, or `LeaseClient`.",
+      "blocks": [
+        {
+          "type": "commands",
+          "lines": [
+            {
+              "run": "secret-lease start example-gcp-bot --ttl 2h",
+              "does": "mint a read-only lease (human only)"
+            },
+            {
+              "run": "secret-lease start example-gcp-bot --rw --ttl 30m",
+              "does": "mint a write-enabled lease (human only)"
+            },
+            {
+              "run": "secret-lease start example-gcp-bot --session <id>",
+              "does": "restrict a lease to one agent session"
+            },
+            {
+              "run": "secret-lease stop example-gcp-bot",
+              "does": "revoke a lease early (human only)"
+            },
+            {
+              "run": "secret-lease status",
+              "does": "show active leases and remaining time"
+            },
+            {
+              "run": "secret-lease req example-gcp-bot GET /api/v10/users/@me",
+              "does": "send an HTTP call through an active lease"
+            }
+          ]
+        },
+        {
+          "type": "code",
+          "lang": "python",
+          "caption": "Call an active lease from Python using secret_lease_client.py.",
+          "code": "from secret_lease_client import LeaseClient\n\napi = LeaseClient(\"example-gcp-bot\")\nme = api.get(\"/api/v10/users/@me\").json()"
+        }
+      ]
+    },
+    {
+      "id": "files",
+      "heading": "Files and tests",
+      "lead": "The tool is Python 3 standard library only; run the test suite with Apple Python on macOS.",
+      "blocks": [
+        {
+          "type": "table",
+          "columns": [
+            "File",
+            "Purpose"
+          ],
+          "rows": [
+            [
+              "`secret-lease`",
+              "CLI and isolated local reverse HTTP proxy"
+            ],
+            [
+              "[secret_lease_client.py](secret_lease_client.py)",
+              "Stdlib Python client (`LeaseClient`)"
+            ],
+            [
+              "[profiles.example.json](profiles.example.json)",
+              "Sample config with pinned binaries and profiles"
+            ],
+            [
+              "[test_secret_lease.py](test_secret_lease.py)",
+              "Unit tests for proxy, providers, and scrubbing"
+            ],
+            [
+              "[AGENTS.md](AGENTS.md)",
+              "Full backend schema, security model, and agent rules"
+            ]
+          ]
+        },
+        {
+          "type": "commands",
+          "lines": [
+            {
+              "run": "/usr/bin/python3 -B test_secret_lease.py",
+              "does": "run the unit test suite"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

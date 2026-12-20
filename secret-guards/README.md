@@ -1,69 +1,71 @@
-# Secret Guard Hooks (`secret-guards`)
+# secret-guards
 
-## When you need this page
+Two PreToolUse hooks that stop coding agents from quietly fetching raw secrets or bypassing secret-lease.
 
-Use these `PreToolUse` hooks when coding agents (Claude Code, Codex, or Antigravity) run on a machine with secret manager access. They stop agents from quietly fetching raw secrets or working around `secret-lease`.
+Use this with Claude Code, Codex, or Antigravity on machines that have secret-manager CLI access or local API tokens.
 
-- **Need the timed local HTTP credential proxy itself:** see [secret-lease](../secret-lease/README.md).
-- **Need defense against an adversarial or untrusted agent:** these hooks are guardrails for well-meaning agents, not a security boundary. Real enforcement belongs in IAM and OS-level credential isolation.
+- **You need the timed local HTTP credential proxy itself:** see [secret-lease](https://github.com/echochamber/tools/tree/main/secret-lease).
+- **You are a coding agent:** read [AGENTS.md](AGENTS.md) instead.
 
-## What is included
+## What the two hooks enforce
 
-| Hook | Purpose | Config file (beside hook) |
-| :--- | :--- | :--- |
-| `hooks/guard-secret-scripts.py` | Blocks writing secret-fetching code outside sanctioned folders; requires interactive approval (`ask` / `force_ask`) before running inline secret fetches or scripts containing them | `guard-secret-scripts.config.json` |
-| `hooks/guard-secret-lease.py` | Blocks agents from running `secret-lease start`/`stop`, fetching leased secrets directly (or bulk-dumping them) from any supported secret manager, reading protected local token folders, or editing `secret-lease` files | `guard-secret-lease.config.json` |
+Both hooks are stdlib-only Python 3.9+ scripts that read their config beside the resolved script.
 
-Both hooks use Python 3 standard library only (Python 3.9+), with zero external dependencies.
+| Hook | Enforces | Config file |
+| --- | --- | --- |
+| [guard-secret-scripts.py](hooks/guard-secret-scripts.py) | Redirects secret script writes; asks before running fetches | `guard-secret-scripts.config.json` |
+| [guard-secret-lease.py](hooks/guard-secret-lease.py) | Denies lease start/stop, edits, and direct leased-secret fetches | `guard-secret-lease.config.json` |
+
+- **Missing config:** Falls back to built-in defaults.
+- **Invalid config:** Fails closed and denies every checked call until repaired.
+- **No env override:** Neither hook accepts an env var or flag to repoint its config.
 
 ## Built-in secret manager coverage
 
-Both hooks cover these secret manager CLIs out of the box (`guard-secret-scripts.py` also accepts `extra_fetch_patterns`):
+Both hooks recognize major cloud, vault, SaaS, and local secret CLIs without extra config.
 
-| Secret manager | CLI covered |
-| :--- | :--- |
-| Google Cloud Secret Manager | `gcloud` (`secrets versions access`, including `alpha`/`beta`) |
-| AWS Secrets Manager | `aws` (`secretsmanager get-secret-value`, `batch-get-secret-value`) |
-| AWS SSM Parameter Store | `aws` (`ssm get-parameter`, `get-parameters`, `get-parameters-by-path`) |
-| Azure Key Vault | `az` (`keyvault secret show`, `show-deleted`, `download`, `backup`) |
-| HashiCorp Vault / OpenBao | `vault`, `bao` (`kv get`, `read`, `unwrap`) |
-| 1Password | `op` (`read`, `item get`, `document get`, `inject`, `run`, `environment`) |
-| Doppler | `doppler` (`secrets get`, `download`, `substitute`, `run`, bare `secrets` without `--only-names`) |
-| macOS Keychain | `security` (`find-generic-password`, `find-internet-password`, `dump-keychain -d`) |
+| Secret manager | CLI |
+| --- | --- |
+| **Cloud** |  |
+| Google Cloud Secret Manager | `gcloud` |
+| AWS Secrets Manager | `aws` |
+| AWS SSM Parameter Store | `aws` |
+| Azure Key Vault | `az` |
+| **Vault, SaaS, and local** |  |
+| HashiCorp Vault and OpenBao | `vault`, `bao` |
+| 1Password | `op` |
+| Doppler | `doppler` |
+| macOS Keychain | `security` |
 
-*Note: For AWS SSM, `guard-secret-scripts.py` gates reads with `--with-decryption` so plaintext config stays open. `guard-secret-lease.py` denies reads of leased SSM parameters either way.*
+> [!NOTE]
+> Add custom CLIs with `extra_fetch_patterns` in `guard-secret-scripts.config.json`; see [AGENTS.md](AGENTS.md) for matched subcommands.
 
-## Setup
+## Install and register
 
-1. Copy the `hooks/` folder to a fixed location on your machine.
-2. Copy each `*.config.example.json` beside its hook:
-   - `hooks/guard-secret-scripts.config.example.json` -> `hooks/guard-secret-scripts.config.json`
-   - `hooks/guard-secret-lease.config.example.json` -> `hooks/guard-secret-lease.config.json`
-3. Verify what each hook resolved:
+Copy the hooks to a fixed folder, create their config files, register them, and lock the folder.
 
-```bash
-python3 hooks/guard-secret-scripts.py --show-config
-python3 hooks/guard-secret-lease.py --show-config
-```
-
-4. Register both hooks as `PreToolUse` hooks in your harness configuration:
-   - **Claude Code / Codex:** run `python3 /path/to/hooks/guard-secret-lease.py` and `python3 /path/to/hooks/guard-secret-scripts.py claude`.
-   - **Antigravity:** run `python3 /path/to/hooks/guard-secret-lease.py agy` and `python3 /path/to/hooks/guard-secret-scripts.py agy`.
-5. Prevent agents from modifying the hooks or their configs. On macOS, lock `hooks/` with `chflags -R uchg /path/to/hooks` and add an `Edit`/`Write` deny rule.
-
-## Config behavior
-
-Each hook reads `<hook-name>.config.json` from its own resolved directory (following symlinks). No environment variable or flag overrides that path, so an agent cannot repoint a guard at another config.
-
-- **Missing config file:** the hook falls back to its built-in `DEFAULT_CONFIG`.
-- **Present but invalid config file:** the hook fails closed. Every checked tool call is denied until the config file is fixed.
-
-## Tests
-
-Run these from a human terminal. `test_guard_secret_scripts.py` holds literal fetch strings that trigger the live hook under an agent:
+1. Copy hooks and example configs
+   Copy each `*.config.example.json` beside its hook as `*.config.json` and edit paths.
+2. Verify resolved configs
+   Run `--show-config` on each hook to confirm zero config errors.
+3. Register PreToolUse hooks
+   Wire both hooks in Claude Code, Codex, or Antigravity using the commands in [AGENTS.md](AGENTS.md).
+4. Lock the hooks folder
+   On macOS, run `chflags -R uchg /path/to/hooks` and add an Edit/Write deny rule.
 
 ```bash
-python3 -B hooks/test_guard_secret_lease.py
-python3 -B hooks/test_guard_secret_scripts.py
-python3 -B hooks/test_guard_secret_scripts_config.py
+python3 hooks/guard-secret-scripts.py --show-config   # print resolved folders and fetch patterns
+python3 hooks/guard-secret-lease.py --show-config     # print resolved protected paths and leased secrets
 ```
+
+## Run the tests
+
+Run the test suites from a human terminal; `test_guard_secret_scripts.py` triggers the live hook under an agent.
+
+```bash
+python3 -B hooks/test_guard_secret_lease.py            # test secret-lease guard and multi-provider matching
+python3 -B hooks/test_guard_secret_scripts.py          # test secret-scripts guard across built-in CLIs
+python3 -B hooks/test_guard_secret_scripts_config.py   # test config loading, custom patterns, and fail-closed errors
+```
+
+<!-- Built by noslop from README.noslop.json. Edit the plan, then run: readme build README.noslop.json -->
