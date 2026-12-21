@@ -11,6 +11,11 @@
     "doppler": "/opt/homebrew/bin/doppler",
     "security": "/usr/bin/security"
   },
+  "provider_defaults": {
+    "gcp": {
+      "config": "default"
+    }
+  },
   "profiles": {
     "example-discord-bot": {
       "kind": "discord",
@@ -21,7 +26,9 @@
         "name": "example-bot-token"
       },
       "upstream": "https://discord.com",
-      "allowed_path_prefixes": ["/api/v10/"],
+      "allowed_path_prefixes": [
+        "/api/v10/"
+      ],
       "auth_header": "Authorization",
       "auth_value_template": "Bot {secret}",
       "default_ttl": "2h",
@@ -72,7 +79,16 @@
       "timeout_seconds": 60,
       "default_ttl": "30m",
       "max_ttl": "2h",
-      "description": "Production Postgres inspection via pinned psql wrapper (read-only by default)"
+      "description": "Production Postgres inspection via pinned psql wrapper (read-only by default)",
+      "fetch_hook": "extensions/gcp_pam_audit.py",
+      "fetch_hook_config": {
+        "pam": {
+          "entitlement": "prod-postgres-admin-secret",
+          "location": "global",
+          "duration": "1800s",
+          "revoke_after_fetch": true
+        }
+      }
     },
     "example-aws-api": {
       "secret": {
@@ -83,7 +99,9 @@
         "json_key": "api_key"
       },
       "upstream": "https://api.example.com",
-      "allowed_path_prefixes": ["/v1/"],
+      "allowed_path_prefixes": [
+        "/v1/"
+      ],
       "auth_header": "Authorization",
       "auth_value_template": "Bearer {secret}",
       "default_ttl": "1h",
@@ -96,7 +114,9 @@
         "reference": "op://Dev/Example API/credential"
       },
       "upstream": "https://api.example.com",
-      "allowed_path_prefixes": ["/v1/"],
+      "allowed_path_prefixes": [
+        "/v1/"
+      ],
       "auth_header": "Authorization",
       "auth_value_template": "Bearer {secret}",
       "default_ttl": "1h",
@@ -111,7 +131,9 @@
         "name": "EXAMPLE_API_KEY"
       },
       "upstream": "https://api.example.com",
-      "allowed_path_prefixes": ["/v1/"],
+      "allowed_path_prefixes": [
+        "/v1/"
+      ],
       "auth_header": "Authorization",
       "auth_value_template": "Bearer {secret}",
       "default_ttl": "1h",

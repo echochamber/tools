@@ -190,27 +190,59 @@ def _read_operator(profiles_path: str) -> str:
     return raw.strip() if isinstance(raw, str) and raw.strip() else DEFAULT_OPERATOR
 
 
-def _read_wrapper_paths(profiles_path: str) -> list[str]:
+def _profiles_d_dir(profiles_path: str) -> str:
+    return os.path.join(os.path.dirname(os.path.realpath(profiles_path)), "profiles.d")
+
+
+def _load_merged_profiles(profiles_path: str) -> dict[str, dict[str, Any]]:
+    merged: dict[str, dict[str, Any]] = {}
+    profiles_d = Path(_profiles_d_dir(profiles_path))
+    if profiles_d.is_dir():
+        for p in sorted(profiles_d.iterdir(), key=lambda x: x.name):
+            if p.name.startswith(".") or p.suffix != ".json" or not p.is_file():
+                continue
+            try:
+                pack = json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            profs = pack.get("profiles") if isinstance(pack, dict) else None
+            if isinstance(profs, dict):
+                for name, spec in profs.items():
+                    if isinstance(spec, dict):
+                        merged[name] = spec
     try:
         data = json.loads(Path(profiles_path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return []
-    profiles = data.get("profiles") if isinstance(data, dict) else None
-    if not isinstance(profiles, dict):
-        return []
+        data = {}
+    base_profs = data.get("profiles") if isinstance(data, dict) else None
+    if isinstance(base_profs, dict):
+        for name, spec in base_profs.items():
+            if isinstance(spec, dict):
+                merged[name] = spec
+    return merged
+
+
+def _read_profile_script_paths(profiles_path: str, key: str) -> list[str]:
+    profiles = _load_merged_profiles(profiles_path)
     base_dir = os.path.dirname(os.path.realpath(profiles_path))
     found: list[str] = []
     for spec in profiles.values():
-        if not isinstance(spec, dict):
+        raw_p = spec.get(key)
+        if not isinstance(raw_p, str) or not raw_p.strip():
             continue
-        raw_w = spec.get("wrapper")
-        if not isinstance(raw_w, str) or not raw_w.strip():
-            continue
-        expanded = _expand(raw_w.strip())
+        expanded = _expand(raw_p.strip())
         resolved = os.path.abspath(expanded if os.path.isabs(expanded) else os.path.join(base_dir, expanded))
         if resolved not in found:
             found.append(resolved)
     return found
+
+
+def _read_wrapper_paths(profiles_path: str) -> list[str]:
+    return _read_profile_script_paths(profiles_path, "wrapper")
+
+
+def _read_fetch_hook_paths(profiles_path: str) -> list[str]:
+    return _read_profile_script_paths(profiles_path, "fetch_hook")
 
 
 CONFIG_ERROR: str | None = None
@@ -224,8 +256,9 @@ DEFAULT_PROFILES_PATH = _expand(CONFIG["profiles_path"])
 FALLBACK_SECRET_TO_PROFILE: dict[str, str] = dict(CONFIG["fallback_secrets"])
 PROTECTED_WRITE_ROOTS = [_expand(p) for p in CONFIG["protected_paths"]] + [
     DEFAULT_PROFILES_PATH,
+    _profiles_d_dir(DEFAULT_PROFILES_PATH),
     CONFIG_PATH,
-] + _read_wrapper_paths(DEFAULT_PROFILES_PATH)
+] + _read_wrapper_paths(DEFAULT_PROFILES_PATH) + _read_fetch_hook_paths(DEFAULT_PROFILES_PATH)
 TOKEN_PATHS = [_token_path_entry(e) for e in CONFIG["protected_token_paths"]]
 OPERATOR = _read_operator(DEFAULT_PROFILES_PATH)
 
@@ -392,13 +425,8 @@ def load_guarded_profiles(profiles_path: str = DEFAULT_PROFILES_PATH) -> list[di
     """Return structured guarded secret entries from profiles.json plus fallback_secrets."""
     entries: list[dict[str, Any]] = []
     seen_primary: set[tuple[str, str]] = set()
-    try:
-        data = json.loads(Path(profiles_path).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        data = {}
-
-    profiles = data.get("profiles") if isinstance(data, dict) else None
-    if isinstance(profiles, dict):
+    profiles = _load_merged_profiles(profiles_path)
+    if profiles:
         for prof_name, spec in profiles.items():
             if not isinstance(spec, dict):
                 continue

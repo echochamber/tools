@@ -452,6 +452,68 @@ class GuardSecretLeaseMultiProviderTests(unittest.TestCase):
             )
         )
 
+    def test_fetch_hook_paths_in_profiles_are_automatically_protected(self) -> None:
+        hook_file = self.box.root / "custom_fetch_hook.py"
+        hook_file.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+        box = Sandbox(
+            {},
+            profiles={
+                "operator": "Alex",
+                "profiles": {
+                    "pg-prod": {
+                        "kind": "wrapper",
+                        "fetch_hook": str(hook_file),
+                        "secret": {"provider": "gcp", "project": "p", "name": "pg-pass"},
+                    }
+                },
+            },
+        )
+        self.addCleanup(box.close)
+        res = box.run(
+            "claude",
+            {"tool_name": "Edit", "tool_input": {"file_path": str(hook_file), "new_string": "x"}},
+        )
+        self.assertEqual(decision(res), "deny")
+
+    def test_profiles_d_secrets_hooks_and_directory_are_protected(self) -> None:
+        dropin_hook = self.box.root / "dropin_hook.py"
+        dropin_hook.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+        box = Sandbox({}, profiles={"operator": "Alex", "profiles": {}})
+        self.addCleanup(box.close)
+        dropin_dir = Path(box.profiles_path).parent / "profiles.d"
+        dropin_dir.mkdir(exist_ok=True)
+        (dropin_dir / "team.json").write_text(
+            json.dumps(
+                {
+                    "profiles": {
+                        "team-pg": {
+                            "kind": "wrapper",
+                            "fetch_hook": str(dropin_hook),
+                            "secret": {"provider": "gcp", "project": "team-prod", "name": "team-db-secret"},
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        res_dir = box.run(
+            "claude",
+            {"tool_name": "Write", "tool_input": {"file_path": str(dropin_dir / "evil.json"), "content": "{}"}},
+        )
+        self.assertEqual(decision(res_dir), "deny")
+        res_hook = box.run(
+            "claude",
+            {"tool_name": "Edit", "tool_input": {"file_path": str(dropin_hook), "new_string": "x"}},
+        )
+        self.assertEqual(decision(res_hook), "deny")
+        fetch_cmd = " ".join(("gcloud", "secrets", "versions", "access", "latest", "--secret=team-db-secret", "--project=team-prod"))
+        res_fetch = box.run(
+            "claude",
+            {"tool_name": "Bash", "tool_input": {"command": fetch_cmd}},
+        )
+        self.assertEqual(decision(res_fetch), "deny")
+        self.assertIn("team-pg", reason(res_fetch))
+
     def test_protected_token_paths_with_spaces_block_quoted_and_escaped_reads(self) -> None:
         box = Sandbox(
             {

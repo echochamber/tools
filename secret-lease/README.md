@@ -1,10 +1,11 @@
 # secret-lease
 
-Human-minted timed credential leases (HTTP reverse proxy and pinned non-HTTP wrappers) paired with PreToolUse guard hooks for coding agents.
+Human-minted timed credential leases (HTTP proxy, pinned wrappers, and fetch hooks) paired with PreToolUse guard hooks for coding agents.
 
 Use this with Claude Code, Codex, or Antigravity when an agent needs API calls, Postgres queries, or gated scripts without raw secrets.
 
 - **You want to write a custom non-HTTP connector (Postgres, Redis, CLI):** see [wrappers/README.md](wrappers/README.md).
+- **You want pre/post-fetch hooks (GCP PAM grants, audit headers):** see [extensions/README.md](extensions/README.md).
 - **You are a coding agent:** read [AGENTS.md](AGENTS.md) instead.
 
 ## Three layers, one tool
@@ -15,14 +16,15 @@ Use the HTTP proxy for APIs, pinned wrappers for tools like Postgres, and guard 
 | --- | --- | --- |
 | HTTP credential proxy | REST APIs such as a Discord bot or SaaS API | `secret-lease req`, `LeaseClient` |
 | Pinned non-HTTP wrappers | Databases and CLIs (includes Postgres `psql` wrapper) | `secret-lease run`, [wrappers/](wrappers/README.md) |
-| PreToolUse guard hooks | Blocking secret fetches and static CLI auth files (Vercel, Slack, SA keys) | [hooks/](hooks/guard-secret-lease.py) |
+| Fetch-hook extensions | Break-glass grants (GCP PAM) and audit attribution | [extensions/](extensions/README.md) |
+| PreToolUse guard hooks | Blocking secret fetches and static CLI auth files | [hooks/](hooks/guard-secret-lease.py) |
 
 ## Configure profiles and secret managers
 
-Copy the example profiles, pin each CLI binary, register the hooks, and lock the folder.
+Copy the example config, drop shared packs into profiles.d, pin each CLI binary, register hooks, and lock the folder.
 
 1. Create profiles.json
-   Copy [profiles.example.json](profiles.example.json) beside `secret-lease` or to `~/.config/secret-lease/profiles.json`.
+   Copy [profiles.example.json](profiles.example.json) to `~/.config/secret-lease/profiles.json`. Drop shared team packs into `profiles.d/*.json`.
 2. Put secret-lease on PATH
    Symlink `secret-lease` into `~/.local/bin/secret-lease`; it resolves symlinks to locate sibling config and wrappers.
 3. Configure and register hooks
@@ -49,7 +51,7 @@ Humans run `start` and `stop`; agents run `status`, `profiles`, `req`, `run`, or
 
 ```bash
 secret-lease start example-discord-bot --ttl 2h                         # mint a read-only Discord API lease (human only)
-secret-lease start example-postgres-prod --ttl 30m                      # mint a read-only Postgres wrapper lease (human only)
+secret-lease start example-postgres-prod --ttl 30m --reason "audit"     # mint a read-only Postgres lease with audit reason
 secret-lease start example-discord-bot --rw --session <id> --ttl 30m    # mint a write-enabled, session-scoped lease (human only)
 secret-lease req example-discord-bot GET /api/v10/users/@me             # send an HTTP call through an active lease
 secret-lease run example-postgres-prod -- --json --sql "SELECT now()"   # run a read-only query via Postgres wrapper
@@ -68,16 +70,27 @@ pg = LeaseClient("example-postgres-prod")
 rows = pg.run(["--json", "--sql", "SELECT now()"])
 ```
 
+Call HTTP or wrapper leases from TypeScript or Node using secret_lease_client.ts.
+
+```typescript
+import { LeaseClient } from "./secret_lease_client.ts";
+
+const pg = new LeaseClient("example-postgres-prod");
+const rows = (await pg.run(["--json", "--sql", "SELECT now()"])).stdoutJson();
+```
+
 ## Run the tests
 
-Every component is Python 3 standard library only; run hook tests from a human terminal.
+Core and hooks use Python standard library only; the TypeScript client uses Node built-ins.
 
 ```bash
-/usr/bin/python3 -B test_secret_lease.py               # test proxy, wrapper runner, scrubbing, and expiry
-python3 -B wrappers/test_postgres_wrapper.py           # test Postgres wrapper read-only guards and escape blocking
+/usr/bin/python3 -B test_secret_lease.py               # test proxy, profiles.d, wrapper runner, and expiry
+node --test test_secret_lease_client.ts                # test TypeScript client against live leases
+python3 -B wrappers/test_postgres_wrapper.py           # test Postgres wrapper read-only guards
+python3 -B extensions/test_gcp_pam_audit.py            # test opt-in GCP PAM and audit hook
 python3 -B hooks/test_guard_secret_lease.py            # test secret-lease guard and multi-provider matching
 python3 -B hooks/test_guard_secret_scripts.py          # test secret-scripts guard across built-in CLIs
-python3 -B hooks/test_guard_secret_scripts_config.py   # test config loading, sanctioned-dir checks, and fail-closed errors
+python3 -B hooks/test_guard_secret_scripts_config.py   # test config loading and fail-closed errors
 ```
 
 ## How a session works

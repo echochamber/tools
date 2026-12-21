@@ -1031,5 +1031,285 @@ class WrapperRunnerTests(unittest.TestCase):
             sl.validate_wrapper_profile({"wrapper": "../outside.py"}, base_dir=str(self.root))
 
 
+
+class FetchHookTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.fake_bin = self.root / "fake-gcloud"
+        self.fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        self.fake_bin.chmod(0o755)
+        self.log_path = self.root / "hook_events.jsonl"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _make_hook(self, name: str, body: str) -> Path:
+        p = self.root / name
+        p.write_text("#!/usr/bin/env python3\n" + body, encoding="utf-8")
+        p.chmod(0o755)
+        return p
+
+    def test_fetch_hook_validation_and_env_guardrails(self) -> None:
+        hook = self._make_hook("ok_hook.py", "print('{}')\n")
+        spec = sl.validate_fetch_hook_profile(
+            {"fetch_hook": str(hook), "fetch_hook_config": {"k": "v"}},
+            base_dir=str(self.root),
+        )
+        self.assertIsNotNone(spec)
+        assert spec is not None
+        self.assertEqual(spec["config"], {"k": "v"})
+
+        self.assertIsNone(sl.validate_fetch_hook_profile({}))
+        with self.assertRaises(ValueError):
+            sl.validate_fetch_hook_profile({"fetch_hook": "../outside.py"}, base_dir=str(self.root))
+        with self.assertRaises(ValueError):
+            sl.validate_fetch_hook_profile({"fetch_hook": str(hook), "fetch_hook_config": "bad"})
+        with self.assertRaises(ValueError):
+            sl.validate_fetch_hook_profile({"fetch_hook": str(hook), "fetch_hook_timeout_seconds": 0})
+
+        self.assertEqual(
+            sl.validate_fetch_hook_env({"CLOUDSDK_CORE_REQUEST_REASON": "ok"}),
+            {"CLOUDSDK_CORE_REQUEST_REASON": "ok"},
+        )
+        for bad_key in ("PATH", "HOME", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "PYTHONPATH"):
+            with self.assertRaises(ValueError):
+                sl.validate_fetch_hook_env({bad_key: "x"})
+        with self.assertRaises(ValueError):
+            sl.validate_fetch_hook_env({"SAFE_VAR": "line1\nline2"})
+
+    def test_fetch_secret_with_hooks_runs_before_merges_env_and_runs_after(self) -> None:
+        hook = self._make_hook(
+            "lifecycle_hook.py",
+            (
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                "phase = sys.argv[1]\n"
+                "payload = json.loads(sys.stdin.read())\n"
+                f"log = Path({str(self.log_path)!r})\n"
+                "with log.open('a', encoding='utf-8') as fh:\n"
+                "    fh.write(json.dumps({'phase': phase, 'payload': payload}) + '\\n')\n"
+                "if phase == 'before':\n"
+                "    print(json.dumps({\n"
+                "        'env': {'CLOUDSDK_CORE_REQUEST_REASON': 'tag=' + payload['source']},\n"
+                "        'state': {'ticket': 't-42'},\n"
+                "        'audit': {'ticket': 't-42'},\n"
+                "    }))\n"
+                "else:\n"
+                "    print('{}')\n"
+            ),
+        )
+        cfg = {"binaries": {"gcloud": str(self.fake_bin)}}
+        profile = {
+            "secret": {"provider": "gcp", "project": "p1", "name": "s1"},
+            "fetch_hook": str(hook),
+            "fetch_hook_config": {"flag": True},
+        }
+        seen_extra_env: dict[str, str] = {}
+
+        def fake_fetcher(_cfg, _profile, *, home_override=None, extra_env=None):
+            if extra_env:
+                seen_extra_env.update(extra_env)
+            return DUMMY_SECRET
+
+        secret, audit = sl.fetch_secret_with_hooks(
+            cfg,
+            profile,
+            profile_name="demo",
+            mode="ro",
+            ttl_seconds=1800,
+            operator="alex",
+            source="paseo",
+            reason="check sandbox",
+            session="sess_123456",
+            base_dir=str(self.root),
+            fetcher=fake_fetcher,
+        )
+        self.assertEqual(secret, DUMMY_SECRET)
+        self.assertEqual(audit, {"ticket": "t-42"})
+        self.assertEqual(seen_extra_env, {"CLOUDSDK_CORE_REQUEST_REASON": "tag=paseo"})
+
+        events = [json.loads(line) for line in self.log_path.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([e["phase"] for e in events], ["before", "after"])
+        self.assertEqual(events[0]["payload"]["reason"], "check sandbox")
+        self.assertNotIn(DUMMY_SECRET, json.dumps(events))
+        self.assertEqual(events[1]["payload"]["outcome"], "ok")
+        self.assertEqual(events[1]["payload"]["state"], {"ticket": "t-42"})
+
+    def test_fetch_hook_after_runs_on_fetch_error_and_before_failure_aborts(self) -> None:
+        hook = self._make_hook(
+            "err_hook.py",
+            (
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                "phase = sys.argv[1]\n"
+                "payload = json.loads(sys.stdin.read())\n"
+                f"log = Path({str(self.log_path)!r})\n"
+                "with log.open('a', encoding='utf-8') as fh:\n"
+                "    fh.write(json.dumps({'phase': phase, 'outcome': payload.get('outcome'), 'state': payload.get('state')}) + '\\n')\n"
+                "if phase == 'before' and payload['config'].get('fail_before'):\n"
+                "    print('denied by policy', file=sys.stderr)\n"
+                "    sys.exit(2)\n"
+                "print(json.dumps({'state': {'grant': 'g-1'}}) if phase == 'before' else '{}')\n"
+            ),
+        )
+        cfg = {"binaries": {"gcloud": str(self.fake_bin)}}
+        profile = {
+            "secret": {"provider": "gcp", "project": "p1", "name": "s1"},
+            "fetch_hook": str(hook),
+            "fetch_hook_config": {},
+        }
+
+        def failing_fetcher(_cfg, _profile, *, home_override=None, extra_env=None):
+            raise RuntimeError("secret fetch boom")
+
+        with self.assertRaisesRegex(RuntimeError, "secret fetch boom"):
+            sl.fetch_secret_with_hooks(
+                cfg,
+                profile,
+                profile_name="demo",
+                mode="ro",
+                ttl_seconds=1800,
+                operator="alex",
+                source="terminal",
+                base_dir=str(self.root),
+                fetcher=failing_fetcher,
+            )
+        events = [json.loads(line) for line in self.log_path.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(events[1], {"phase": "after", "outcome": "error", "state": {"grant": "g-1"}})
+
+        self.log_path.unlink()
+        profile_fail = {**profile, "fetch_hook_config": {"fail_before": True}}
+        called = False
+
+        def never_fetcher(*_args, **_kwargs):
+            nonlocal called
+            called = True
+            return DUMMY_SECRET
+
+        with self.assertRaisesRegex(RuntimeError, "denied by policy"):
+            sl.fetch_secret_with_hooks(
+                cfg,
+                profile_fail,
+                profile_name="demo",
+                mode="ro",
+                ttl_seconds=1800,
+                operator="alex",
+                source="terminal",
+                base_dir=str(self.root),
+                fetcher=never_fetcher,
+            )
+        self.assertFalse(called)
+        events = [json.loads(line) for line in self.log_path.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([e["phase"] for e in events], ["before"])
+
+    def test_start_cli_accepts_reason_and_source(self) -> None:
+        args = sl.build_parser().parse_args(
+            ["start", "demo", "--ttl", "30m", "--source", "paseo", "--reason", "check sandbox"]
+        )
+        self.assertEqual(args.source, "paseo")
+        self.assertEqual(args.reason, "check sandbox")
+
+
+
+class ProfilesDropInAndDefaultsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.profiles_path = self.root / "profiles.json"
+        self.dropin_dir = self.root / "profiles.d"
+        self.dropin_dir.mkdir()
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_profiles_d_merges_dropins_and_base_file_overrides(self) -> None:
+        self.profiles_path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "operator": "Alex",
+                    "binaries": {"gcloud": "/usr/bin/true"},
+                    "provider_defaults": {"gcp": {"config": "work"}},
+                    "profiles": {
+                        "shared-api": {
+                            "secret": {"provider": "gcp", "project": "local-override", "name": "s1"},
+                            "upstream": "https://override.example",
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        (self.dropin_dir / "10-team.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "profiles": {
+                        "team-db": {
+                            "secret": {"provider": "gcp", "project": "team-prod", "name": "db-pass"},
+                            "upstream": "https://team.example",
+                        },
+                        "shared-api": {
+                            "secret": {"provider": "gcp", "project": "team-orig", "name": "s1"},
+                            "upstream": "https://orig.example",
+                        },
+                        "personal-db": {
+                            "secret": {
+                                "provider": "gcp",
+                                "config": "personal",
+                                "project": "me",
+                                "name": "p1",
+                            },
+                            "upstream": "https://me.example",
+                        },
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        cfg = sl.load_profiles(str(self.profiles_path))
+        self.assertEqual(set(cfg["profiles"]), {"team-db", "shared-api", "personal-db"})
+        self.assertEqual(cfg["profiles"]["shared-api"]["upstream"], "https://override.example")
+
+        spec_team = sl.normalize_secret_spec(cfg["profiles"]["team-db"], cfg=cfg)
+        self.assertEqual(spec_team["config"], "work")
+        spec_personal = sl.normalize_secret_spec(cfg["profiles"]["personal-db"], cfg=cfg)
+        self.assertEqual(spec_personal["config"], "personal")
+
+        _, env_team, _, _ = sl.build_fetch_plan(cfg, cfg["profiles"]["team-db"], binary_override="/usr/bin/true")
+        self.assertEqual(env_team["CLOUDSDK_ACTIVE_CONFIG_NAME"], "work")
+
+    def test_profiles_d_rejects_privileged_keys_and_duplicate_profiles(self) -> None:
+        self.profiles_path.write_text(json.dumps({"version": 1, "operator": "Alex"}), encoding="utf-8")
+        (self.dropin_dir / "bad.json").write_text(
+            json.dumps({"binaries": {"gcloud": "/evil/gcloud"}, "profiles": {}}),
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ValueError, "disallowed top-level"):
+            sl.load_profiles(str(self.profiles_path))
+        (self.dropin_dir / "bad.json").unlink()
+
+        (self.dropin_dir / "a.json").write_text(
+            json.dumps({"profiles": {"dup": {"secret": {"provider": "gcp", "project": "p", "name": "s"}}}}),
+            encoding="utf-8",
+        )
+        (self.dropin_dir / "b.json").write_text(
+            json.dumps({"profiles": {"dup": {"secret": {"provider": "gcp", "project": "p", "name": "s"}}}}),
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ValueError, "duplicate profile 'dup'"):
+            sl.load_profiles(str(self.profiles_path))
+
+    def test_provider_defaults_rejects_secret_name_keys(self) -> None:
+        self.profiles_path.write_text(
+            json.dumps({"version": 1, "provider_defaults": {"gcp": {"name": "not-allowed"}}}),
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ValueError, "not allowed as a default"):
+            sl.load_profiles(str(self.profiles_path))
+
+
 if __name__ == "__main__":
     unittest.main()

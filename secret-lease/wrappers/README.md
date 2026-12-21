@@ -1,6 +1,8 @@
 # Writing custom `secret-lease` wrappers
 
-Use a wrapper when a coding agent needs timed access to a non-HTTP tool (such as Postgres, Redis, or a CLI) under the same `start --ttl 2h`, `--rw`, `--session`, scrubbing, and `audit.jsonl` lifecycle as HTTP leases.
+## When you need a wrapper
+
+Use a wrapper for timed access to a non-HTTP tool like Postgres, Redis, or a CLI. Wrappers share the same `--ttl`, `--rw`, `--session`, scrubbing, and `audit.jsonl` lifecycle as HTTP leases. For pre-fetch hooks (like GCP PAM), see [extensions/README.md](../extensions/README.md).
 
 ## Contract
 
@@ -43,9 +45,9 @@ When an agent calls `secret-lease run <profile> -- <args...>`:
 
 ## Rules for safe wrappers
 
-- **Lock the wrapper file:** `guard-secret-lease.py` automatically protects every `wrapper` path listed in `profiles.json`, and on macOS keep custom wrappers under `chflags uchg`.
+- **Lock the wrapper file:** `guard-secret-lease.py` protects every `wrapper` path listed in `profiles.json` or `profiles.d/`. On macOS, keep custom wrappers under `chflags uchg`.
 - **Validate caller arguments:** reject shell-escape meta-commands (like `psql`'s `\!`), dangerous flags, and writes when `SECRET_LEASE_MODE != "rw"`.
-- **Never print secrets:** stdout/stderr scrubbing catches direct leaks, but a wrapper should avoid echoing env vars or connection URLs.
+- **Never print secrets:** stdout and stderr scrubbing catches direct leaks. Even so, wrappers should not echo env vars or connection URLs.
 - **Keep real boundaries in IAM/DB roles:** pair read-only wrappers with a read-only database user whenever possible.
 
 See [example_wrapper.py](example_wrapper.py) for a minimal template and [postgres.py](postgres.py) for a full implementation.

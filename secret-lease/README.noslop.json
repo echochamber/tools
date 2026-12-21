@@ -1,13 +1,17 @@
 {
   "type": "readme",
   "name": "secret-lease",
-  "what": "Human-minted timed credential leases (HTTP reverse proxy and pinned non-HTTP wrappers) paired with PreToolUse guard hooks for coding agents.",
+  "what": "Human-minted timed credential leases (HTTP proxy, pinned wrappers, and fetch hooks) paired with PreToolUse guard hooks for coding agents.",
   "for": "Use this with Claude Code, Codex, or Antigravity when an agent needs API calls, Postgres queries, or gated scripts without raw secrets.",
   "agents": "AGENTS.md",
   "elsewhere": [
     {
       "if": "You want to write a custom non-HTTP connector (Postgres, Redis, CLI)",
       "go": "see [wrappers/README.md](wrappers/README.md)."
+    },
+    {
+      "if": "You want pre/post-fetch hooks (GCP PAM grants, audit headers)",
+      "go": "see [extensions/README.md](extensions/README.md)."
     }
   ],
   "visitors": [
@@ -16,7 +20,7 @@
       "stays": true
     },
     {
-      "who": "a developer wanting PreToolUse hooks that block direct secret-manager fetches across 8 secret managers",
+      "who": "a developer wanting PreToolUse hooks that block direct secret-manager fetches across cloud and local secret stores",
       "stays": true
     },
     {
@@ -34,8 +38,8 @@
       "a": "HTTP profiles use secret-lease req <profile> <METHOD> <PATH> (or LeaseClient); wrapper profiles such as Postgres use secret-lease run <profile> -- <args...>."
     },
     {
-      "q": "What do the two PreToolUse guard hooks enforce?",
-      "a": "guard-secret-lease.py denies lease start/stop, edits to lease or wrapper files, and direct fetches of leased secrets; guard-secret-scripts.py funnels ad-hoc secret scripts into sanctioned directories and requires approval before running them."
+      "q": "How do teams share profile definitions without overwriting personal config?",
+      "a": "Drop shared profile files into profiles.d/*.json next to profiles.json and keep local binaries and provider_defaults in profiles.json."
     },
     {
       "q": "Where is the full backend schema, hook match list, and security model?",
@@ -67,8 +71,13 @@
               "`secret-lease run`, [wrappers/](wrappers/README.md)"
             ],
             [
+              "Fetch-hook extensions",
+              "Break-glass grants (GCP PAM) and audit attribution",
+              "[extensions/](extensions/README.md)"
+            ],
+            [
               "PreToolUse guard hooks",
-              "Blocking secret fetches and static CLI auth files (Vercel, Slack, SA keys)",
+              "Blocking secret fetches and static CLI auth files",
               "[hooks/](hooks/guard-secret-lease.py)"
             ]
           ]
@@ -78,14 +87,14 @@
     {
       "id": "setup",
       "heading": "Configure profiles and secret managers",
-      "lead": "Copy the example profiles, pin each CLI binary, register the hooks, and lock the folder.",
+      "lead": "Copy the example config, drop shared packs into profiles.d, pin each CLI binary, register hooks, and lock the folder.",
       "blocks": [
         {
           "type": "steps",
           "items": [
             {
               "do": "Create profiles.json",
-              "detail": "Copy [profiles.example.json](profiles.example.json) beside `secret-lease` or to `~/.config/secret-lease/profiles.json`."
+              "detail": "Copy [profiles.example.json](profiles.example.json) to `~/.config/secret-lease/profiles.json`. Drop shared team packs into `profiles.d/*.json`."
             },
             {
               "do": "Put secret-lease on PATH",
@@ -176,8 +185,8 @@
               "does": "mint a read-only Discord API lease (human only)"
             },
             {
-              "run": "secret-lease start example-postgres-prod --ttl 30m",
-              "does": "mint a read-only Postgres wrapper lease (human only)"
+              "run": "secret-lease start example-postgres-prod --ttl 30m --reason \"audit\"",
+              "does": "mint a read-only Postgres lease with audit reason"
             },
             {
               "run": "secret-lease start example-discord-bot --rw --session <id> --ttl 30m",
@@ -202,24 +211,38 @@
           "lang": "python",
           "caption": "Call HTTP or wrapper leases from Python using secret_lease_client.py.",
           "code": "from secret_lease_client import LeaseClient\n\napi = LeaseClient(\"example-discord-bot\")\nme = api.get(\"/api/v10/users/@me\").json()\n\npg = LeaseClient(\"example-postgres-prod\")\nrows = pg.run([\"--json\", \"--sql\", \"SELECT now()\"])"
+        },
+        {
+          "type": "code",
+          "lang": "ts",
+          "caption": "Call HTTP or wrapper leases from TypeScript or Node using secret_lease_client.ts.",
+          "code": "import { LeaseClient } from \"./secret_lease_client.ts\";\n\nconst pg = new LeaseClient(\"example-postgres-prod\");\nconst rows = (await pg.run([\"--json\", \"--sql\", \"SELECT now()\"])).stdoutJson();"
         }
       ]
     },
     {
       "id": "tests",
       "heading": "Run the tests",
-      "lead": "Every component is Python 3 standard library only; run hook tests from a human terminal.",
+      "lead": "Core and hooks use Python standard library only; the TypeScript client uses Node built-ins.",
       "blocks": [
         {
           "type": "commands",
           "lines": [
             {
               "run": "/usr/bin/python3 -B test_secret_lease.py",
-              "does": "test proxy, wrapper runner, scrubbing, and expiry"
+              "does": "test proxy, profiles.d, wrapper runner, and expiry"
+            },
+            {
+              "run": "node --test test_secret_lease_client.ts",
+              "does": "test TypeScript client against live leases"
             },
             {
               "run": "python3 -B wrappers/test_postgres_wrapper.py",
-              "does": "test Postgres wrapper read-only guards and escape blocking"
+              "does": "test Postgres wrapper read-only guards"
+            },
+            {
+              "run": "python3 -B extensions/test_gcp_pam_audit.py",
+              "does": "test opt-in GCP PAM and audit hook"
             },
             {
               "run": "python3 -B hooks/test_guard_secret_lease.py",
@@ -231,7 +254,7 @@
             },
             {
               "run": "python3 -B hooks/test_guard_secret_scripts_config.py",
-              "does": "test config loading, sanctioned-dir checks, and fail-closed errors"
+              "does": "test config loading and fail-closed errors"
             }
           ]
         }
