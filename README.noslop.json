@@ -59,11 +59,6 @@
               "name": "Agent security",
               "rows": [
                 [
-                  "[secret-guards](https://github.com/echochamber/tools/tree/main/secret-guards)",
-                  "PreToolUse hooks that gate secret scripts and enforce secret-lease.",
-                  "[secret-guards.zip](https://github.com/echochamber/tools/releases/download/secret-guards-latest/secret-guards.zip)"
-                ],
-                [
                   "[secret-lease](https://github.com/echochamber/tools/tree/main/secret-lease)",
                   "Timed credential proxy, pinned non-HTTP wrappers, and PreToolUse secret guards.",
                   "[secret-lease.zip](https://github.com/echochamber/tools/releases/download/secret-lease-latest/secret-lease.zip)"

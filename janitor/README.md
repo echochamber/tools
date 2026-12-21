@@ -56,8 +56,7 @@ Every component uses the Python 3.9+ standard library and macOS built-in tools.
 | --- | --- |
 | [janitor.py](janitor.py) | Schema validator, `dir_fd` pruner, and CLI |
 | [rules.example.json](rules.example.json) | Sample rules using `match`, `exclude`, and `recursive` |
-| [com.user.janitor.plist](com.user.janitor.plist) | launchd template for daily `05:30` runs to `~/Library/Logs/janitor.log` |
-| [install.sh](install.sh) | macOS launchd installer, plist renderer, and uninstaller |
+| [install.sh](install.sh) | macOS launchd installer, plist generator, and uninstaller |
 | [test_janitor.py](test_janitor.py) | Standard library unit tests |
 
 ```bash

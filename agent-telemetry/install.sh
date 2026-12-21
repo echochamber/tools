@@ -52,27 +52,24 @@ if [[ $in_place == 1 ]]; then
   tool_dir=$HERE
 fi
 
-plist=$(python3 - "$HERE/$LABEL.plist" "$node_path" "$tool_dir" "$DATA_DIR" "$path_value" <<'PY'
-import plistlib, sys
-tpl, node_path, tool_dir, data_dir, path_val = sys.argv[1:6]
-subs = {
-    "__NODE__": node_path,
-    "__TOOL_DIR__": tool_dir,
-    "__DATA_DIR__": data_dir,
-    "__PATH__": path_val,
+plist=$(python3 - "$LABEL" "$node_path" "$tool_dir" "$DATA_DIR" "$path_value" <<'PY'
+import plistlib
+import sys
+
+label, node_path, tool_dir, data_dir, path_val = sys.argv[1:6]
+log_path = f"{data_dir}/receiver.log"
+data = {
+    "Label": label,
+    "ProgramArguments": [node_path, f"{tool_dir}/receiver.mjs"],
+    "WorkingDirectory": tool_dir,
+    "RunAtLoad": True,
+    "KeepAlive": True,
+    "ThrottleInterval": 30,
+    "EnvironmentVariables": {"PATH": path_val},
+    "ProcessType": "Background",
+    "StandardOutPath": log_path,
+    "StandardErrorPath": log_path,
 }
-def walk(v):
-    if isinstance(v, str):
-        for k, rep in subs.items():
-            v = v.replace(k, rep)
-        return v
-    if isinstance(v, list):
-        return [walk(x) for x in v]
-    if isinstance(v, dict):
-        return {k: walk(val) for k, val in v.items()}
-    return v
-with open(tpl, "rb") as fh:
-    data = walk(plistlib.load(fh))
 sys.stdout.buffer.write(plistlib.dumps(data, fmt=plistlib.FMT_XML))
 PY
 )

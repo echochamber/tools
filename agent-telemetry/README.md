@@ -129,7 +129,7 @@ Zero external dependencies: Node 20+ stdlib for the receiver and Python 3.9+ std
 | `agent-otel` | SQLite indexer and CLI for status, skills, compare, session, sync |
 | `skill-hook.py` | PostToolUse hook that fingerprints skill file reads |
 | `ship-antigravity.py` | Incremental Antigravity transcript-to-OTLP shipper |
-| `install.sh` | Installs launchd plist (`com.user.agent-telemetry.plist`) and CLI link |
+| `install.sh` | Generates and installs the launchd plist and CLI link |
 | `config.json` | Default port, output path, and forwarding settings |
 
 ```bash

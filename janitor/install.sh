@@ -58,31 +58,24 @@ if [[ $in_place == 1 ]]; then
   tool_dir=$HERE
 fi
 
-plist=$(/usr/bin/python3 - "$HERE/$LABEL.plist" "$tool_dir" "$HOME" <<'PY'
+plist=$(/usr/bin/python3 - "$LABEL" "$tool_dir" "$HOME" <<'PY'
 import plistlib
 import sys
 
-tpl, tool_dir, home_dir = sys.argv[1:4]
-subs = {
-    "__TOOL_DIR__": tool_dir,
-    "__HOME__": home_dir,
+label, tool_dir, home_dir = sys.argv[1:4]
+log_path = f"{home_dir}/Library/Logs/janitor.log"
+data = {
+    "Label": label,
+    "ProgramArguments": ["/usr/bin/python3", f"{tool_dir}/janitor.py"],
+    "WorkingDirectory": tool_dir,
+    "StartCalendarInterval": {"Hour": 5, "Minute": 30},
+    "RunAtLoad": False,
+    "Nice": 10,
+    "EnvironmentVariables": {"HOME": home_dir},
+    "ProcessType": "Background",
+    "StandardOutPath": log_path,
+    "StandardErrorPath": log_path,
 }
-
-
-def walk(val):
-    if isinstance(val, str):
-        for key, rep in subs.items():
-            val = val.replace(key, rep)
-        return val
-    if isinstance(val, list):
-        return [walk(item) for item in val]
-    if isinstance(val, dict):
-        return {k: walk(v) for k, v in val.items()}
-    return val
-
-
-with open(tpl, "rb") as fh:
-    data = walk(plistlib.load(fh))
 sys.stdout.buffer.write(plistlib.dumps(data, fmt=plistlib.FMT_XML))
 PY
 )

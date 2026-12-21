@@ -184,12 +184,8 @@
               "Sample rules using `match`, `exclude`, and `recursive`"
             ],
             [
-              "[com.user.janitor.plist](com.user.janitor.plist)",
-              "launchd template for daily `05:30` runs to `~/Library/Logs/janitor.log`"
-            ],
-            [
               "[install.sh](install.sh)",
-              "macOS launchd installer, plist renderer, and uninstaller"
+              "macOS launchd installer, plist generator, and uninstaller"
             ],
             [
               "[test_janitor.py](test_janitor.py)",

@@ -14,7 +14,6 @@ Each tool folder contains its own source, README, and LICENSE file.
 | Tool | Description | Download |
 | --- | --- | --- |
 | **Agent security** |  |  |
-| [secret-guards](https://github.com/echochamber/tools/tree/main/secret-guards) | PreToolUse hooks that gate secret scripts and enforce secret-lease. | [secret-guards.zip](https://github.com/echochamber/tools/releases/download/secret-guards-latest/secret-guards.zip) |
 | [secret-lease](https://github.com/echochamber/tools/tree/main/secret-lease) | Timed credential proxy, pinned non-HTTP wrappers, and PreToolUse secret guards. | [secret-lease.zip](https://github.com/echochamber/tools/releases/download/secret-lease-latest/secret-lease.zip) |
 | **Agent workflows** |  |  |
 | [agent-telemetry](https://github.com/echochamber/tools/tree/main/agent-telemetry) | Local OTLP receiver and SQLite CLI for agent token and skill costs. | [agent-telemetry.zip](https://github.com/echochamber/tools/releases/download/agent-telemetry-latest/agent-telemetry.zip) |
