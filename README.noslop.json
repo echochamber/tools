@@ -62,6 +62,11 @@
                   "[secret-guards](https://github.com/echochamber/tools/tree/main/secret-guards)",
                   "PreToolUse hooks that gate secret scripts and enforce secret-lease.",
                   "[secret-guards.zip](https://github.com/echochamber/tools/releases/download/secret-guards-latest/secret-guards.zip)"
+                ],
+                [
+                  "[secret-lease](https://github.com/echochamber/tools/tree/main/secret-lease)",
+                  "Timed credential proxy, pinned non-HTTP wrappers, and PreToolUse secret guards.",
+                  "[secret-lease.zip](https://github.com/echochamber/tools/releases/download/secret-lease-latest/secret-lease.zip)"
                 ]
               ]
             },
@@ -102,16 +107,6 @@
                   "[wireframe](https://github.com/echochamber/tools/tree/main/wireframe)",
                   "Renders live web pages as gray-box wireframe PNGs with proposed placeholders.",
                   "[wireframe.zip](https://github.com/echochamber/tools/releases/download/wireframe-latest/wireframe.zip)"
-                ]
-              ]
-            },
-            {
-              "name": "Other",
-              "rows": [
-                [
-                  "[secret-lease](https://github.com/echochamber/tools/tree/main/secret-lease)",
-                  "Human-minted, time-bounded local HTTP credential proxy for coding agents.",
-                  "[secret-lease.zip](https://github.com/echochamber/tools/releases/download/secret-lease-latest/secret-lease.zip)"
                 ]
               ]
             }

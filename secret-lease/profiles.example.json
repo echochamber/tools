@@ -12,7 +12,7 @@
     "security": "/usr/bin/security"
   },
   "profiles": {
-    "example-gcp-bot": {
+    "example-discord-bot": {
       "kind": "discord",
       "secret": {
         "provider": "gcp",
@@ -26,7 +26,53 @@
       "auth_value_template": "Bot {secret}",
       "default_ttl": "2h",
       "max_ttl": "4h",
-      "description": "Example Discord bot token in Google Cloud Secret Manager"
+      "description": "Discord bot REST API (read messages, optional --guild write scoping)"
+    },
+    "example-postgres-staging": {
+      "kind": "wrapper",
+      "secret": {
+        "provider": "gcp",
+        "config": "default",
+        "project": "example-staging",
+        "name": "example-postgres-password-staging"
+      },
+      "wrapper": "wrappers/postgres.py",
+      "secret_delivery": "env",
+      "secret_env": "PGPASSWORD",
+      "wrapper_config": {
+        "host": "db.staging.example.internal",
+        "port": 5432,
+        "dbname": "postgres",
+        "user": "postgres",
+        "sslmode": "require"
+      },
+      "timeout_seconds": 60,
+      "default_ttl": "1h",
+      "max_ttl": "2h",
+      "description": "Staging Postgres inspection via pinned psql wrapper (read-only by default)"
+    },
+    "example-postgres-prod": {
+      "kind": "wrapper",
+      "secret": {
+        "provider": "gcp",
+        "config": "default",
+        "project": "example-prod",
+        "name": "example-postgres-password-prod"
+      },
+      "wrapper": "wrappers/postgres.py",
+      "secret_delivery": "env",
+      "secret_env": "PGPASSWORD",
+      "wrapper_config": {
+        "host": "db.prod.example.internal",
+        "port": 5432,
+        "dbname": "postgres",
+        "user": "readonly_user",
+        "sslmode": "require"
+      },
+      "timeout_seconds": 60,
+      "default_ttl": "30m",
+      "max_ttl": "2h",
+      "description": "Production Postgres inspection via pinned psql wrapper (read-only by default)"
     },
     "example-aws-api": {
       "secret": {
@@ -42,7 +88,7 @@
       "auth_value_template": "Bearer {secret}",
       "default_ttl": "1h",
       "max_ttl": "2h",
-      "description": "Example API key stored as JSON in AWS Secrets Manager"
+      "description": "REST API key stored as JSON in AWS Secrets Manager"
     },
     "example-1password-api": {
       "secret": {
@@ -55,7 +101,7 @@
       "auth_value_template": "Bearer {secret}",
       "default_ttl": "1h",
       "max_ttl": "2h",
-      "description": "Example API token stored in 1Password"
+      "description": "REST API token stored in 1Password"
     },
     "example-doppler-api": {
       "secret": {
@@ -70,7 +116,7 @@
       "auth_value_template": "Bearer {secret}",
       "default_ttl": "1h",
       "max_ttl": "2h",
-      "description": "Example API token stored in Doppler"
+      "description": "REST API token stored in Doppler"
     }
   }
 }

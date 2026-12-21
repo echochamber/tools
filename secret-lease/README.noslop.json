@@ -1,30 +1,26 @@
 {
   "type": "readme",
   "name": "secret-lease",
-  "what": "A human-minted, time-bounded local HTTP reverse proxy that injects API tokens for coding agents without exposing raw secrets.",
-  "for": "Use this when a local coding agent needs repeated HTTP API calls using a token kept in a secret manager.",
+  "what": "Human-minted timed credential leases (HTTP reverse proxy and pinned non-HTTP wrappers) paired with PreToolUse guard hooks for coding agents.",
+  "for": "Use this with Claude Code, Codex, or Antigravity when an agent needs API calls, Postgres queries, or gated scripts without raw secrets.",
   "agents": "AGENTS.md",
   "elsewhere": [
     {
-      "if": "You need PreToolUse hooks that block agents from fetching secrets directly",
-      "go": "see [secret-guards](https://github.com/echochamber/tools/tree/main/secret-guards)."
-    },
-    {
-      "if": "You need per-command approval for non-HTTP secrets like database passwords",
-      "go": "use `guard-secret-scripts.py` in [secret-guards](https://github.com/echochamber/tools/tree/main/secret-guards)."
+      "if": "You want to write a custom non-HTTP connector (Postgres, Redis, CLI)",
+      "go": "see [wrappers/README.md](wrappers/README.md)."
     }
   ],
   "visitors": [
     {
-      "who": "a developer letting Claude Code or Codex call an authenticated API without pasting a token into chat",
+      "who": "a developer letting Claude Code or Codex call HTTP APIs or run read-only Postgres queries without pasting secrets into chat",
       "stays": true
     },
     {
-      "who": "a user checking which secret managers work with secret-lease",
+      "who": "a developer wanting PreToolUse hooks that block direct secret-manager fetches across 8 secret managers",
       "stays": true
     },
     {
-      "who": "someone looking for an IAM role broker for AWS or GCP CLI commands",
+      "who": "a security engineer looking for a kernel sandbox for untrusted code",
       "stays": false
     }
   ],
@@ -34,51 +30,55 @@
       "a": "Run secret-lease start <profile> --ttl 2h for read-only, or add --rw to allow writes."
     },
     {
-      "q": "Where does secret-lease read its profile configuration?",
-      "a": "profiles.json beside the script, or ~/.config/secret-lease/profiles.json."
+      "q": "How does an agent call an HTTP profile versus a non-HTTP wrapper profile?",
+      "a": "HTTP profiles use secret-lease req <profile> <METHOD> <PATH> (or LeaseClient); wrapper profiles such as Postgres use secret-lease run <profile> -- <args...>."
     },
     {
-      "q": "How does a Python script call an active lease?",
-      "a": "Import LeaseClient from secret_lease_client.py and call api.get(...) or api.post(...)."
+      "q": "What do the two PreToolUse guard hooks enforce?",
+      "a": "guard-secret-lease.py denies lease start/stop, edits to lease or wrapper files, and direct fetches of leased secrets; guard-secret-scripts.py funnels ad-hoc secret scripts into sanctioned directories and requires approval before running them."
     },
     {
-      "q": "Where is the full list of secret manager fields and security details?",
+      "q": "Where is the full backend schema, hook match list, and security model?",
       "a": "In AGENTS.md."
     }
   ],
   "sections": [
     {
       "id": "how",
-      "heading": "How a lease works",
-      "lead": "You mint a timed lease in your terminal; agents call localhost and never see the secret.",
+      "heading": "Three layers, one tool",
+      "lead": "Use the HTTP proxy for APIs, pinned wrappers for tools like Postgres, and guard hooks to keep agents on the rails.",
       "blocks": [
         {
-          "type": "steps",
-          "items": [
-            {
-              "do": "Mint a lease in your terminal",
-              "detail": "`secret-lease start` fetches the token once using a pinned CLI binary and a minimal allowlisted environment."
-            },
-            {
-              "do": "Hand off over a stdin pipe",
-              "detail": "The token lives only in memory inside an isolated `/usr/bin/python3 -I` proxy on `127.0.0.1`."
-            },
-            {
-              "do": "Agents call the local proxy",
-              "detail": "The proxy injects auth headers, enforces read-only by default, pins the upstream origin, and scrubs responses."
-            }
+          "type": "table",
+          "columns": [
+            "Layer",
+            "Use when",
+            "Entry point"
+          ],
+          "rows": [
+            [
+              "HTTP credential proxy",
+              "REST APIs such as a Discord bot or SaaS API",
+              "`secret-lease req`, `LeaseClient`"
+            ],
+            [
+              "Pinned non-HTTP wrappers",
+              "Databases and CLIs (includes Postgres `psql` wrapper)",
+              "`secret-lease run`, [wrappers/](wrappers/README.md)"
+            ],
+            [
+              "PreToolUse guard hooks",
+              "Blocking secret fetches and static CLI auth files (Vercel, Slack, SA keys)",
+              "[hooks/](hooks/guard-secret-lease.py)"
+            ]
           ]
-        },
-        {
-          "type": "note",
-          "text": "Pair this tool with `guard-secret-lease.py` from `secret-guards` so agents cannot run `start` or fetch leased secrets directly."
         }
       ]
     },
     {
       "id": "setup",
-      "heading": "Configure profiles and backends",
-      "lead": "Copy the example config, pin each secret-manager CLI path, and lock the folder against agent edits.",
+      "heading": "Configure profiles and secret managers",
+      "lead": "Copy the example profiles, pin each CLI binary, register the hooks, and lock the folder.",
       "blocks": [
         {
           "type": "steps",
@@ -89,44 +89,48 @@
             },
             {
               "do": "Put secret-lease on PATH",
-              "detail": "Symlink `secret-lease` into `~/.local/bin/secret-lease`; it resolves symlinks when locating sibling config."
+              "detail": "Symlink `secret-lease` into `~/.local/bin/secret-lease`; it resolves symlinks to locate sibling config and wrappers."
             },
             {
-              "do": "Lock the files",
-              "detail": "On macOS, run `chflags -R uchg <folder>` so agents cannot alter profiles or upstream hosts."
+              "do": "Configure and register hooks",
+              "detail": "Copy both `hooks/*.config.example.json` files, verify with `--show-config`, and wire PreToolUse hooks (see [AGENTS.md](AGENTS.md))."
+            },
+            {
+              "do": "Lock the folder",
+              "detail": "On macOS, run `chflags -R uchg <folder>` and add an Edit/Write deny rule so agents cannot edit profiles, hooks, or wrappers."
             }
           ]
         },
         {
           "type": "table",
           "columns": [
-            "Provider",
-            "CLI",
-            "Notes"
+            "Secret manager",
+            "Provider key",
+            "CLI"
           ],
           "groups": [
             {
-              "name": "Cloud secret managers",
+              "name": "Cloud",
               "rows": [
                 [
+                  "Google Cloud Secret Manager",
                   "`gcp`",
-                  "`gcloud`",
-                  "Google Cloud Secret Manager; legacy `gcp_*` keys still work"
+                  "`gcloud`"
                 ],
                 [
+                  "AWS Secrets Manager",
                   "`aws-secretsmanager`",
-                  "`aws`",
-                  "AWS Secrets Manager; supports `json_key` extraction"
+                  "`aws`"
                 ],
                 [
+                  "AWS SSM Parameter Store",
                   "`aws-ssm`",
-                  "`aws`",
-                  "AWS SSM Parameter Store with decryption"
+                  "`aws`"
                 ],
                 [
+                  "Azure Key Vault",
                   "`azure-keyvault`",
-                  "`az`",
-                  "Azure Key Vault secret lookup"
+                  "`az`"
                 ]
               ]
             },
@@ -134,119 +138,138 @@
               "name": "Vault, SaaS, and local",
               "rows": [
                 [
+                  "HashiCorp Vault and OpenBao",
                   "`vault`",
-                  "`vault` or `bao`",
-                  "HashiCorp Vault and OpenBao (KV or raw engine)"
+                  "`vault`, `bao`"
                 ],
                 [
+                  "1Password",
                   "`1password`",
-                  "`op`",
-                  "1Password `op://` references with caching disabled"
+                  "`op`"
                 ],
                 [
+                  "Doppler",
                   "`doppler`",
-                  "`doppler`",
-                  "Doppler project and config secret lookup"
+                  "`doppler`"
                 ],
                 [
+                  "macOS Keychain",
                   "`keychain`",
-                  "`/usr/bin/security`",
-                  "macOS Keychain generic and internet passwords"
+                  "`security`"
                 ]
               ]
             }
           ]
-        },
-        {
-          "type": "note",
-          "text": "See [AGENTS.md](AGENTS.md) for every backend key, env allowlist rule, and auth-flow caveat."
         }
       ]
     },
     {
       "id": "commands",
-      "heading": "Mint leases and send requests",
-      "lead": "Humans run `start` and `stop`; agents run `status`, `profiles`, `req`, or `LeaseClient`.",
+      "heading": "Mint leases and call tools",
+      "lead": "Humans run `start` and `stop`; agents run `status`, `profiles`, `req`, `run`, or `LeaseClient`.",
       "blocks": [
         {
           "type": "commands",
           "lines": [
             {
-              "run": "secret-lease start example-gcp-bot --ttl 2h",
-              "does": "mint a read-only lease (human only)"
+              "run": "secret-lease start example-discord-bot --ttl 2h",
+              "does": "mint a read-only Discord API lease (human only)"
             },
             {
-              "run": "secret-lease start example-gcp-bot --rw --ttl 30m",
-              "does": "mint a write-enabled lease (human only)"
+              "run": "secret-lease start example-postgres-prod --ttl 30m",
+              "does": "mint a read-only Postgres wrapper lease (human only)"
             },
             {
-              "run": "secret-lease start example-gcp-bot --session <id>",
-              "does": "restrict a lease to one agent session"
+              "run": "secret-lease start example-discord-bot --rw --session <id> --ttl 30m",
+              "does": "mint a write-enabled, session-scoped lease (human only)"
             },
             {
-              "run": "secret-lease stop example-gcp-bot",
-              "does": "revoke a lease early (human only)"
-            },
-            {
-              "run": "secret-lease status",
-              "does": "show active leases and remaining time"
-            },
-            {
-              "run": "secret-lease req example-gcp-bot GET /api/v10/users/@me",
+              "run": "secret-lease req example-discord-bot GET /api/v10/users/@me",
               "does": "send an HTTP call through an active lease"
+            },
+            {
+              "run": "secret-lease run example-postgres-prod -- --json --sql \"SELECT now()\"",
+              "does": "run a read-only query via Postgres wrapper"
+            },
+            {
+              "run": "secret-lease stop example-discord-bot",
+              "does": "revoke a lease and wipe memory (human only)"
             }
           ]
         },
         {
           "type": "code",
           "lang": "python",
-          "caption": "Call an active lease from Python using secret_lease_client.py.",
-          "code": "from secret_lease_client import LeaseClient\n\napi = LeaseClient(\"example-gcp-bot\")\nme = api.get(\"/api/v10/users/@me\").json()"
+          "caption": "Call HTTP or wrapper leases from Python using secret_lease_client.py.",
+          "code": "from secret_lease_client import LeaseClient\n\napi = LeaseClient(\"example-discord-bot\")\nme = api.get(\"/api/v10/users/@me\").json()\n\npg = LeaseClient(\"example-postgres-prod\")\nrows = pg.run([\"--json\", \"--sql\", \"SELECT now()\"])"
         }
       ]
     },
     {
-      "id": "files",
-      "heading": "Files and tests",
-      "lead": "The tool is Python 3 standard library only; run the test suite with Apple Python on macOS.",
+      "id": "tests",
+      "heading": "Run the tests",
+      "lead": "Every component is Python 3 standard library only; run hook tests from a human terminal.",
       "blocks": [
-        {
-          "type": "table",
-          "columns": [
-            "File",
-            "Purpose"
-          ],
-          "rows": [
-            [
-              "`secret-lease`",
-              "CLI and isolated local reverse HTTP proxy"
-            ],
-            [
-              "[secret_lease_client.py](secret_lease_client.py)",
-              "Stdlib Python client (`LeaseClient`)"
-            ],
-            [
-              "[profiles.example.json](profiles.example.json)",
-              "Sample config with pinned binaries and profiles"
-            ],
-            [
-              "[test_secret_lease.py](test_secret_lease.py)",
-              "Unit tests for proxy, providers, and scrubbing"
-            ],
-            [
-              "[AGENTS.md](AGENTS.md)",
-              "Full backend schema, security model, and agent rules"
-            ]
-          ]
-        },
         {
           "type": "commands",
           "lines": [
             {
               "run": "/usr/bin/python3 -B test_secret_lease.py",
-              "does": "run the unit test suite"
+              "does": "test proxy, wrapper runner, scrubbing, and expiry"
+            },
+            {
+              "run": "python3 -B wrappers/test_postgres_wrapper.py",
+              "does": "test Postgres wrapper read-only guards and escape blocking"
+            },
+            {
+              "run": "python3 -B hooks/test_guard_secret_lease.py",
+              "does": "test secret-lease guard and multi-provider matching"
+            },
+            {
+              "run": "python3 -B hooks/test_guard_secret_scripts.py",
+              "does": "test secret-scripts guard across built-in CLIs"
+            },
+            {
+              "run": "python3 -B hooks/test_guard_secret_scripts_config.py",
+              "does": "test config loading, sanctioned-dir checks, and fail-closed errors"
             }
           ]
+        }
+      ]
+    },
+    {
+      "id": "story",
+      "heading": "How a session works",
+      "lead": "Follow the secret, lease handle, local proxy, and guard hooks from first request to expiry.",
+      "blocks": [
+        {
+          "type": "steps",
+          "items": [
+            {
+              "do": "Direct secret read blocked",
+              "detail": "The agent tries to read the secret directly. Guard hooks block it, so the agent requests a lease.\n\n   ![Direct read blocked](images/step-1-direct-read-blocked.png)"
+            },
+            {
+              "do": "Lease minted into proxy memory",
+              "detail": "The human runs `start --ttl 2h` to pipe the secret into proxy RAM. The agent gets a handle.\n\n   ![Lease minted](images/step-2-lease-minted.png)"
+            },
+            {
+              "do": "HTTP APIs: handle in, secret injected",
+              "detail": "The agent sends `req` with the handle. The proxy injects the secret, scrubs responses, and blocks writes.\n\n   ![HTTP requests proxied](images/step-3-http-requests.png)"
+            },
+            {
+              "do": "Pinned wrappers: daemon runs wrapper",
+              "detail": "The agent calls `run` with the handle. The daemon passes the secret to a locked wrapper (like Postgres).\n\n   ![Pinned wrappers](images/step-4-pinned-wrappers.png)"
+            },
+            {
+              "do": "Lease expired: memory wiped",
+              "detail": "On timer expiry or `stop`, the proxy wipes memory and exits while keeping the redacted audit log.\n\n   ![Lease expired](images/step-5-lease-expired.png)"
+            }
+          ]
+        },
+        {
+          "type": "note",
+          "text": "Best-effort guardrail for non-malicious agents; real boundaries belong in IAM, read-only DB roles, and OS isolation."
         }
       ]
     }

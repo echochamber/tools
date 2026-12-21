@@ -1,21 +1,28 @@
 # secret-lease: Agent and Reference Guide
 
-Read this file when configuring `secret-lease` profiles, calling an active lease from an agent or Python script, or auditing the security model.
+Read this file when configuring `secret-lease` profiles, calling an active HTTP or wrapper lease, building a custom wrapper, wiring the PreToolUse guard hooks, or auditing the security model.
 
 ## Agent usage rules
 
 - Never run `secret-lease start`, `secret-lease stop`, or `secret-lease _serve`. Those commands are human-only and refused when agent environment variables (`CLAUDECODE`, `CODEX_THREAD_ID`, `PASEO_AGENT_ID`, `ANTIGRAVITY_AGENT`, `GEMINI_CLI`, etc.) are set.
 - Never fetch a profiled secret directly from its secret manager when a lease is inactive, expired, or read-only. Stop and ask the configured `operator` to run `secret-lease start <profile> --ttl 2h` (add `--rw` for writes).
-- Allowed agent commands: `secret-lease profiles`, `secret-lease status`, `secret-lease req <profile> <METHOD> <PATH>`, and importing `LeaseClient` from `secret_lease_client.py`.
+- Allowed agent commands: `secret-lease profiles`, `secret-lease status`, `secret-lease req <profile> <METHOD> <PATH>`, `secret-lease run <profile> -- <args...>`, and importing `LeaseClient` from `secret_lease_client.py`.
 
 ## Calling an active lease
 
-CLI:
+HTTP profiles:
 
 ```zsh
 secret-lease status
-secret-lease req example-gcp-bot GET /api/v10/users/@me
-secret-lease req example-gcp-bot POST /api/v10/channels/<id>/messages --json '{"content":"hello"}'
+secret-lease req example-discord-bot GET /api/v10/users/@me
+secret-lease req example-discord-bot POST /api/v10/channels/<id>/messages --json '{"content":"hello"}'
+```
+
+Wrapper profiles (such as Postgres):
+
+```zsh
+secret-lease run example-postgres-staging -- --sql "SELECT now()"
+secret-lease run example-postgres-prod -- --json --sql "SELECT id, email FROM users LIMIT 5"
 ```
 
 Python (`secret_lease_client.py`):
@@ -25,8 +32,11 @@ import sys
 sys.path.insert(0, "/path/to/secret-lease")
 from secret_lease_client import LeaseClient
 
-api = LeaseClient("example-gcp-bot")
+api = LeaseClient("example-discord-bot")
 me = api.get("/api/v10/users/@me").json()
+
+pg = LeaseClient("example-postgres-prod")
+res = pg.run(["--json", "--sql", "SELECT now()"])
 ```
 
 Runtime state files live in `~/.local/state/secret-lease/<profile>.json` (`0600`). Audit records append to `~/.local/state/secret-lease/audit.jsonl` (`0600`) with secrets scrubbed.
@@ -43,16 +53,30 @@ Top-level keys:
 - `gcloud_bin`: legacy alias for `binaries.gcloud`.
 - `profiles`: map of profile name to profile object.
 
-Per-profile keys:
+Common per-profile keys:
 
 - `secret`: backend object (`provider` plus backend keys below). Unknown keys inside `secret` are rejected. Legacy flat `gcp_config`, `gcp_project`, and `gcp_secret` keys remain supported.
+- `default_ttl`, `max_ttl`: duration strings such as `30m`, `2h`, `4h` (defaults `2h` and `4h`).
+- `description`: summary printed by `secret-lease profiles`.
+
+HTTP profile keys (mutually exclusive with `wrapper`):
+
 - `upstream`: single origin URL (`https://...`) that requests forward to.
 - `allowed_path_prefixes`: list of allowed path prefixes (defaults to `["/"]`).
 - `auth_header`: injected header name (defaults to `Authorization`).
 - `auth_value_template`: header value template with `{secret}` placeholder (defaults to `{secret}`).
-- `default_ttl`, `max_ttl`: duration strings such as `30m`, `2h`, `4h` (defaults `2h` and `4h`).
 - `kind`: set to `discord` to enable `--guild <id>` write scoping.
-- `description`: summary printed by `secret-lease profiles`.
+
+Wrapper profile keys (mutually exclusive with `upstream`):
+
+- `kind`: `"wrapper"`.
+- `wrapper`: executable path (absolute, or relative inside the `secret-lease` folder such as `wrappers/postgres.py`).
+- `secret_delivery`: `"env"` (default) or `"stdin"`. Secrets are never passed in `argv`.
+- `secret_env`: environment variable name used when `secret_delivery` is `"env"` (default `"SECRET_LEASE_SECRET"`; dangerous loader/shell vars like `PATH`, `LD_PRELOAD`, `DYLD_*`, `PYTHON*` are rejected).
+- `wrapper_config`: optional JSON object passed to the wrapper via `SECRET_LEASE_CONFIG_JSON`.
+- `timeout_seconds`: per-call timeout (`1`..`300`, default `60`).
+
+See [wrappers/README.md](wrappers/README.md) for the full wrapper contract and [wrappers/postgres.py](wrappers/postgres.py) for the built-in Postgres connector.
 
 ## Secret manager backends
 
@@ -67,23 +91,34 @@ Per-profile keys:
 | `doppler` | `doppler` | `project`, `config`, `name` | `scope`, `json_key` |
 | `keychain` | `security` (defaults to `/usr/bin/security`) | `service` (or `server` for `kind: "internet"`) | `kind`, `account`, `keychain`, `json_key` |
 
-Backend notes:
+## PreToolUse guard hooks (`hooks/`)
 
-- `json_key`: extracts a top-level or dot-separated key when the stored secret is a JSON object.
-- `version`: string for `gcp` and `azure-keyvault`; positive integer for `vault`.
-- `vault`: `binaries.vault` wins over `binaries.bao`; set `addr` to pin the Vault server and `engine: "raw"` for non-KV engines.
-- `aws-secretsmanager` and `aws-ssm`: decode `--output json` scalars so binary/null secrets fail loudly instead of proxying `"None"`.
+Both hooks use Python 3 standard library only (Python 3.9+) and read `<hook-name>.config.json` beside the resolved script (following symlinks; no env or CLI override). Missing config falls back to `DEFAULT_CONFIG`; invalid config fails closed and denies every checked call until fixed.
+
+| Harness | Command (`guard-secret-lease.py`) | Command (`guard-secret-scripts.py`) |
+| :--- | :--- | :--- |
+| Claude Code / Codex | `python3 /path/to/hooks/guard-secret-lease.py` | `python3 /path/to/hooks/guard-secret-scripts.py claude` |
+| Antigravity | `python3 /path/to/hooks/guard-secret-lease.py agy` | `python3 /path/to/hooks/guard-secret-scripts.py agy` |
+
+- `hooks/guard-secret-lease.config.json`: `profiles_path`, `protected_paths` (configured `wrapper` paths in `profiles.json` are added automatically), `protected_token_paths`, `fallback_secrets`.
+- `hooks/guard-secret-scripts.config.json`: `sanctioned_dirs` (defaults: `~/.local/share/secret-scripts` and `~/.cache/secret-scripts`; denies writes/executions if an existing directory is not owned by the current UID or is group/world-writable) and `extra_fetch_patterns`.
+- Inspect resolved hook config: `python3 hooks/guard-secret-lease.py --show-config` and `python3 hooks/guard-secret-scripts.py --show-config`.
 
 ## Security model and limits
 
-- **Process isolation:** `secret-lease` runs under Apple-signed `/usr/bin/python3 -I` (blocks same-user `lldb` attach under SIP while `DevToolsSecurity` is off) and delivers secrets to `_serve` over a stdin pipe.
-- **Allowlisted fetch environment:** fetch subprocesses run with `cwd="/"` and a minimal allowlisted environment (`PATH=/usr/bin:/bin:/usr/sbin:/sbin`, `HOME` and `USER` from `pwd`, locale, `TMPDIR`, plus provider-specific auth pass-throughs). Shell-launcher (`SHELLOPTS`, `PS4`, `BASH_ENV`, `BASH_FUNC_*`), proxy, and endpoint-override variables are dropped. `OP_CACHE=false`, `VAULT_DISABLE_REDIRECTS=true`, `BAO_DISABLE_REDIRECTS=true`, and `AWS_PAGER=""` are enforced.
-- **Auth-flow caveats:** because `PATH` is fixed, AWS `credential_process` helpers need absolute paths in `~/.aws/config`. 1Password Connect (`OP_CONNECT_*`) is not passed through.
-- **Proxy defenses:** enforces exact `Host: 127.0.0.1:<port>` and `X-Secret-Lease` header, rejects browser headers (`Origin`, `Referer`, `Sec-Fetch-*`), rejects path traversal (`..`, `%2e`, `%2f`), disables `3xx` redirect following, and scrubs raw, URL-encoded, and base64 secret variants from responses, headers, errors, and audit logs.
-- **Trust boundary:** any same-user process can read `~/.local/state/secret-lease/<profile>.json` unless `--session` is passed, and an adversarial same-user process can strip env vars or read secret-manager CLI caches (`~/.vault-token`, `~/.azure/msal_token_cache.json`, `~/.doppler/.doppler.yaml`, `~/.aws/credentials`). Real enforcement against untrusted code belongs in IAM.
+- **Process isolation and expiry:** `secret-lease` runs under Apple-signed `/usr/bin/python3 -I` (blocks same-user `lldb` attach under SIP while `DevToolsSecurity` is off) and delivers secrets to `_serve` over a stdin pipe. The daemon checks both monotonic and wall-clock expiry (`expires_at`) on every request and on a 30-second background watchdog, so laptop sleep cannot extend a lease. `status`, `start`, and `req` prune expired state files and send `SIGTERM` to any expired daemon PID still running.
+- **Allowlisted fetch and wrapper environment:** subprocesses run with minimal allowlisted environments (`SHELLOPTS`, `PS4`, `BASH_ENV`, `BASH_FUNC_*`, proxy, and endpoint-override variables are dropped; `OP_CACHE=false`, `VAULT_DISABLE_REDIRECTS=true`, `BAO_DISABLE_REDIRECTS=true`, `AWS_PAGER=""` are enforced).
+- **Proxy and wrapper defenses:** enforces exact `Host: 127.0.0.1:<port>` and `X-Secret-Lease` header, rejects browser headers (`Origin`, `Referer`, `Sec-Fetch-*`), rejects path traversal (`..`, `%2e`, `%2f`), disables `3xx` redirect following, strictly isolates HTTP profiles (`req`) from wrapper profiles (`run`), and scrubs raw, URL-encoded, and base64 secret variants from HTTP responses, headers, wrapper stdout/stderr, errors, and audit logs.
+- **Trust boundary:** best-effort guardrail for non-malicious agents. Real enforcement against untrusted code belongs in IAM policies, read-only database roles, and OS isolation.
 
 ## Running tests
 
+Run from a human terminal (`hooks/test_guard_secret_scripts.py` contains literal secret-fetch strings that trigger the live hook under an agent):
+
 ```zsh
 /usr/bin/python3 -B test_secret_lease.py
+python3 -B wrappers/test_postgres_wrapper.py
+python3 -B hooks/test_guard_secret_lease.py
+python3 -B hooks/test_guard_secret_scripts.py
+python3 -B hooks/test_guard_secret_scripts_config.py
 ```

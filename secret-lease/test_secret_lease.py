@@ -171,7 +171,11 @@ class SecretLeaseTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def _start_server(
-        self, mode: str = "ro", ttl_seconds: int = 120, guild: str | None = None
+        self,
+        mode: str = "ro",
+        ttl_seconds: int = 120,
+        guild: str | None = None,
+        expiry_poll_interval: float = 30.0,
     ) -> sl.LeaseServer:
         srv = sl.LeaseServer(
             profile_name="demobot",
@@ -182,6 +186,7 @@ class SecretLeaseTests(unittest.TestCase):
             state_dir=self.state_dir,
             guild=guild,
             connection_factory=self.stub.connection_factory,
+            expiry_poll_interval=expiry_poll_interval,
         )
         t = threading.Thread(target=srv.serve, daemon=True)
         t.start()
@@ -373,6 +378,71 @@ class SecretLeaseTests(unittest.TestCase):
             pass
         time.sleep(0.2)
         self.assertFalse(state_file.exists())
+
+    def test_wall_clock_expiry_watchdog_handles_sleep_without_requests(self) -> None:
+        import datetime
+
+        srv = self._start_server(mode="ro", ttl_seconds=600, expiry_poll_interval=0.05)
+        state_file = Path(self.state_dir) / "demobot.json"
+        self.assertTrue(state_file.is_file())
+        # Simulate macOS sleep: monotonic deadline still has ~10m left, but wall-clock passed expires_at.
+        srv.expires_at_dt = sl.utc_now() - datetime.timedelta(seconds=1)
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and (state_file.exists() or srv._secret != ""):
+            time.sleep(0.03)
+        self.assertFalse(state_file.exists())
+        self.assertEqual(srv._secret, "")
+
+    def test_wall_clock_expiry_rejected_immediately_on_request(self) -> None:
+        import datetime
+
+        srv = self._start_server(mode="ro", ttl_seconds=600, expiry_poll_interval=30.0)
+        # Confirm server is up and the 30s watchdog is sleeping before simulating clock jump.
+        st0, _, _ = self._raw_request(srv, "GET", "/api/v10/users/@me")
+        self.assertEqual(st0, 200)
+        srv.expires_at_dt = sl.utc_now() - datetime.timedelta(seconds=1)
+        st, _, data = self._raw_request(srv, "GET", "/api/v10/users/@me")
+        self.assertEqual(st, 410)
+        self.assertIn(b"lease_expired", data)
+        deadline = time.monotonic() + 3.0
+        state_file = Path(self.state_dir) / "demobot.json"
+        while time.monotonic() < deadline and state_file.exists():
+            time.sleep(0.03)
+        self.assertFalse(state_file.exists())
+
+    def test_prune_stale_signals_expired_daemon_and_cleans_orphans(self) -> None:
+        import datetime
+
+        past = sl.iso_utc(sl.utc_now() - datetime.timedelta(seconds=10))
+        future = sl.iso_utc(sl.utc_now() + datetime.timedelta(seconds=300))
+
+        expired_path = Path(self.state_dir) / "orphan-expired.json"
+        expired_path.write_text(
+            json.dumps({"profile": "orphan-expired", "pid": 424242, "expires_at": past}),
+            encoding="utf-8",
+        )
+        live_path = Path(self.state_dir) / "active-bot.json"
+        live_path.write_text(
+            json.dumps({"profile": "active-bot", "pid": 525252, "expires_at": future}),
+            encoding="utf-8",
+        )
+
+        killed: list[tuple[int, int]] = []
+
+        def fake_is_pid(pid: int) -> bool:
+            return pid in (424242, 525252)
+
+        def fake_kill(pid: int, sig: int) -> None:
+            killed.append((pid, sig))
+
+        with mock.patch.object(sl, "is_pid_secret_lease", side_effect=fake_is_pid), \
+             mock.patch.object(sl.os, "kill", side_effect=fake_kill):
+            pruned = sl.prune_expired_state_files(self.state_dir)
+
+        self.assertEqual(pruned, 1)
+        self.assertEqual(killed, [(424242, signal.SIGTERM)])
+        self.assertFalse(expired_path.exists())
+        self.assertTrue(live_path.exists())
 
     def test_client_library(self) -> None:
         missing = slc.LeaseClient("missing", state_dir=self.state_dir)
@@ -853,6 +923,112 @@ class SecretProviderTests(unittest.TestCase):
             )
         self.assertNotIn("SECRET_CANARY_LEAK", str(ctx.exception))
         self.assertIn("clean_err", str(ctx.exception))
+
+
+class WrapperRunnerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.state_dir = str(self.root / "state")
+        self._servers: list[tuple[sl.LeaseServer, threading.Thread]] = []
+
+    def tearDown(self) -> None:
+        for srv, t in self._servers:
+            srv.request_shutdown()
+            t.join(timeout=3)
+        self.tmp.cleanup()
+
+    def _make_wrapper(self, name: str, body: str) -> Path:
+        p = self.root / name
+        p.write_text("#!/usr/bin/env python3\n" + body, encoding="utf-8")
+        p.chmod(0o755)
+        return p
+
+    def _start_wrapper_server(
+        self,
+        wrapper_path: Path,
+        *,
+        mode: str = "ro",
+        delivery: str = "env",
+        secret_env: str = "PGPASSWORD",
+        wrapper_config: dict | None = None,
+    ) -> sl.LeaseServer:
+        profile = {
+            "kind": "wrapper",
+            "wrapper": str(wrapper_path),
+            "secret_delivery": delivery,
+            "secret_env": secret_env,
+            "wrapper_config": wrapper_config or {"dbname": "demo"},
+            "timeout_seconds": 15,
+        }
+        srv = sl.LeaseServer(
+            profile_name="pgdemo",
+            profile=profile,
+            secret=DUMMY_SECRET,
+            mode=mode,
+            ttl_seconds=120,
+            state_dir=self.state_dir,
+            wrapper_base_dir=str(self.root),
+        )
+        t = threading.Thread(target=srv.serve, daemon=True)
+        t.start()
+        self._servers.append((srv, t))
+        return srv
+
+    def test_wrapper_env_delivery_scrubs_stdout_stderr_and_blocks_http_req(self) -> None:
+        wrapper = self._make_wrapper(
+            "echo_wrap.py",
+            (
+                "import json, os, sys\n"
+                "sec = os.environ['PGPASSWORD']\n"
+                "cfg = json.loads(os.environ['SECRET_LEASE_CONFIG_JSON'])\n"
+                "print(f\"mode={os.environ['SECRET_LEASE_MODE']} db={cfg['dbname']} args={sys.argv[1:]} leak={sec}\")\n"
+                "print(f\"err_leak={sec}\", file=sys.stderr)\n"
+            ),
+        )
+        self._start_wrapper_server(wrapper, mode="ro")
+        client = slc.LeaseClient("pgdemo", state_dir=self.state_dir)
+
+        res = client.run(["--sql", "SELECT 1"])
+        self.assertEqual(res.returncode, 0)
+        self.assertIn("mode=ro db=demo args=['--sql', 'SELECT 1']", res.stdout_text())
+        self.assertIn("[REDACTED_SECRET]", res.stdout_text())
+        self.assertNotIn(DUMMY_SECRET, res.stdout_text())
+        self.assertNotIn(DUMMY_SECRET, res.stderr_text())
+
+        # Wrapper profiles reject plain HTTP requests.
+        with self.assertRaises(slc.LeaseDeniedError):
+            client.get("/api/v10/users/@me")
+
+    def test_wrapper_stdin_delivery_and_validation_rules(self) -> None:
+        wrapper = self._make_wrapper(
+            "stdin_wrap.py",
+            (
+                "import os, sys\n"
+                "sec = sys.stdin.read().strip()\n"
+                "assert 'PGPASSWORD' not in os.environ\n"
+                "print('oklen=' + str(len(sec)) + ' raw=' + sec)\n"
+            ),
+        )
+        self._start_wrapper_server(wrapper, mode="rw", delivery="stdin")
+        client = slc.LeaseClient("pgdemo", state_dir=self.state_dir)
+
+        res = client.run([])
+        self.assertEqual(res.returncode, 0)
+        self.assertIn(f"oklen={len(DUMMY_SECRET)}", res.stdout_text())
+        self.assertNotIn(DUMMY_SECRET, res.stdout_text())
+
+        # Caller stdin is rejected when secret_delivery is stdin.
+        with self.assertRaises(slc.LeaseDeniedError):
+            client.run([], stdin="conflict")
+
+        # Validation rejects forbidden env vars, relative escape, and mixing upstream+wrapper.
+        with self.assertRaises(ValueError):
+            sl.validate_wrapper_profile({"wrapper": str(wrapper), "upstream": "https://example.com"})
+        with self.assertRaises(ValueError):
+            sl.validate_wrapper_profile({"wrapper": str(wrapper), "secret_env": "LD_PRELOAD"})
+        with self.assertRaises(ValueError):
+            sl.validate_wrapper_profile({"wrapper": "../outside.py"}, base_dir=str(self.root))
 
 
 if __name__ == "__main__":

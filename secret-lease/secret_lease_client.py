@@ -8,6 +8,7 @@ otherwise ~/.config/secret-lease/profiles.json).
 
 from __future__ import annotations
 
+import base64
 import datetime
 import http.client
 import json
@@ -82,6 +83,19 @@ class LeaseResponse:
 
     def json(self) -> Any:
         return json.loads(self.body.decode("utf-8"))
+
+
+@dataclass(frozen=True)
+class LeaseRunResult:
+    returncode: int
+    stdout: bytes
+    stderr: bytes
+
+    def stdout_text(self, encoding: str = "utf-8") -> str:
+        return self.stdout.decode(encoding, errors="replace")
+
+    def stderr_text(self, encoding: str = "utf-8") -> str:
+        return self.stderr.decode(encoding, errors="replace")
 
 
 def _parse_iso_utc(raw: Any) -> datetime.datetime | None:
@@ -205,6 +219,8 @@ class LeaseClient:
                 "invalid_lease_token",
                 "invalid_host",
                 "invalid_path",
+                "wrapper_profile_requires_run",
+                "http_profile_forbids_run",
             ):
                 raise LeaseDeniedError(err_obj.get("message") or f"Lease denied ({resp.status})")
 
@@ -227,3 +243,37 @@ class LeaseClient:
 
     def delete(self, path: str, **kwargs: Any) -> LeaseResponse:
         return self.request("DELETE", path, **kwargs)
+
+    def run(
+        self,
+        args: list[str],
+        *,
+        stdin: bytes | str | None = None,
+        timeout: float | None = None,
+    ) -> LeaseRunResult:
+        """Invoke a pinned wrapper on an active wrapper lease without seeing the raw secret."""
+        payload: dict[str, Any] = {"args": list(args)}
+        if timeout is not None:
+            payload["timeout"] = timeout
+        if stdin is not None:
+            raw_in = stdin.encode("utf-8") if isinstance(stdin, str) else stdin
+            payload["stdin_b64"] = base64.b64encode(raw_in).decode("ascii")
+        resp = self.request(
+            "POST",
+            "/_lease/run",
+            json_body=payload,
+            timeout=(timeout + 10.0) if timeout is not None else max(self.timeout, 70.0),
+        )
+        if resp.status != 200:
+            try:
+                err_obj = resp.json()
+                msg = err_obj.get("message") or resp.text()
+            except ValueError:
+                msg = resp.text()
+            raise LeaseDeniedError(msg)
+        data = resp.json()
+        return LeaseRunResult(
+            returncode=int(data.get("returncode", 1)),
+            stdout=base64.b64decode(data.get("stdout_b64") or ""),
+            stderr=base64.b64decode(data.get("stderr_b64") or ""),
+        )
