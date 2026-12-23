@@ -3,15 +3,17 @@
 # Usage: shrink-video.sh <video> [--width N | --full-size] [--crf N] [--out PATH]
 set -euo pipefail
 
-usage() { echo "usage: shrink-video.sh <video> [--width N | --full-size] [--crf N] [--out PATH]" >&2; exit 2; }
+usage() { echo "usage: shrink-video.sh <video> [--width N | --full-size] [--crf N] [--out PATH] [--creation-time ISO] [--description TEXT]" >&2; exit 2; }
 
-src="" width="" full=0 crf=23 out=""
+src="" width="" full=0 crf=23 out="" creation_time="" description=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --width) [ $# -ge 2 ] || usage; width=$2; shift 2 ;;
     --full-size) full=1; shift ;;
     --crf) [ $# -ge 2 ] || usage; crf=$2; shift 2 ;;
     --out) [ $# -ge 2 ] || usage; out=$2; shift 2 ;;
+    --creation-time) [ $# -ge 2 ] || usage; creation_time=$2; shift 2 ;;
+    --description) [ $# -ge 2 ] || usage; description=$2; shift 2 ;;
     -*) usage ;;
     *) [ -z "$src" ] || usage; src=$1; shift ;;
   esac
@@ -47,9 +49,16 @@ tmpdir=$(mktemp -d "$(dirname "$out")/.shrink-video.XXXXXX")
 trap 'rm -rf -- "$tmpdir"' EXIT
 trap 'exit 143' TERM INT HUP
 
+src_name=$(basename "$src")
+[ -n "$description" ] || description="shrink-video-source:$src_name"
+meta_args=(-metadata comment=shrink-video -metadata "description=$description")
+[ -z "$creation_time" ] || meta_args+=(-metadata "creation_time=$creation_time")
+
 ffmpeg -nostdin -v error -n -i "$src" -vf "scale=$width:-2:flags=lanczos" \
   -c:v libx264 -preset slow -crf "$crf" -pix_fmt yuv420p -fps_mode passthrough \
-  -c:a aac -movflags +faststart -metadata comment=shrink-video "$tmpdir/out.mp4"
+  -c:a aac -movflags +faststart \
+  "${meta_args[@]}" \
+  "$tmpdir/out.mp4"
 mv -n -- "$tmpdir/out.mp4" "$out"
 
 describe() {
