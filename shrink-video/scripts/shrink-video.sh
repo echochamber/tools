@@ -49,7 +49,7 @@ trap 'exit 143' TERM INT HUP
 
 ffmpeg -nostdin -v error -n -i "$src" -vf "scale=$width:-2:flags=lanczos" \
   -c:v libx264 -preset slow -crf "$crf" -pix_fmt yuv420p -fps_mode passthrough \
-  -c:a aac -movflags +faststart "$tmpdir/out.mp4"
+  -c:a aac -movflags +faststart -metadata comment=shrink-video "$tmpdir/out.mp4"
 mv -n -- "$tmpdir/out.mp4" "$out"
 
 describe() {

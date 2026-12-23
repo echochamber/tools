@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Shrink each new macOS screen recording in a folder, with a notification at the start and end.
+"""Shrink each new macOS or QuickRecorder screen recording in a folder, with a notification at the start and end.
 
     shrink-new-recordings.py <folder>
 
@@ -22,7 +22,11 @@ HOME = Path.home()
 CONFIG = Path(os.environ.get("SHRINK_VIDEO_CONFIG", HOME / ".config" / "shrink-video.conf"))
 SEEN = Path(os.environ.get("SHRINK_VIDEO_SEEN", HOME / ".local" / "state" / "shrink-video" / "seen.txt"))
 SHRINK = Path(__file__).resolve().parent / "shrink-video.sh"
-RECORDING = re.compile(r"^Screen Recording \d{4}-\d\d-\d\d at [\d.]+(\s[AP]M)?( \(?\d+\)?)?\.mov$")
+RECORDINGS = (
+    re.compile(r"^Screen Recording \d{4}-\d\d-\d\d at [\d.]+(\s[AP]M)?( \(?\d+\)?)?\.mov$"),
+    re.compile(r"^Recording at \d{4}-\d\d-\d\d [\d.]+(\s[AP]M)?( \(?\d+\)?)?\.(mov|mp4)$"),
+)
+SHRUNK_MARKER = "shrink-video"
 MAX_AGE_S = 3600  # keeps a first run, or turning it back on, from converting the old backlog
 SETTLE_TIMEOUT_S = 120
 
@@ -54,15 +58,60 @@ def mark_seen(path: Path) -> None:
         handle.write(path.name + "\n")
 
 
+def is_recording_name(name: str) -> bool:
+    return any(pattern.match(name) for pattern in RECORDINGS)
+
+
 def already_shrunk(path: Path) -> bool:
     prefix = re.sub(r"\s", "-", path.stem).lower() + "-"
-    return any(p.name.startswith(prefix) and p.suffix == ".mp4" for p in path.parent.iterdir())
+    return any(
+        p != path and p.name.startswith(prefix) and p.suffix == ".mp4"
+        for p in path.parent.iterdir()
+    )
+
+
+def has_shrunk_marker(path: Path) -> bool:
+    probe = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "format_tags=comment",
+            "-of",
+            "default=nw=1:nk=1",
+            str(path),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    return probe.returncode == 0 and probe.stdout.strip() == SHRUNK_MARKER
+
+
+def has_video_stream(path: Path) -> bool:
+    probe = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=codec_type",
+            "-of",
+            "default=nw=1:nk=1",
+            str(path),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    return probe.returncode == 0 and probe.stdout.strip() == "video"
 
 
 def pending(folder: Path) -> list[Path]:
     done, now, found = seen(), time.time(), []
     for path in folder.iterdir():
-        if not RECORDING.match(path.name) or path.name in done:
+        if not is_recording_name(path.name) or path.name in done:
             continue
         try:
             if now - path.stat().st_mtime < MAX_AGE_S and not already_shrunk(path):
@@ -123,6 +172,9 @@ def main(argv: list[str]) -> int:
         if not todo:
             break
         if settled(todo[0]):
+            if has_shrunk_marker(todo[0]) or not has_video_stream(todo[0]):
+                mark_seen(todo[0])
+                continue
             ok = shrink(todo[0]) and ok
         else:
             skipped.add(todo[0].name)
