@@ -6,7 +6,7 @@
   "elsewhere": [
     {
       "if": "You only want the GitHub Actions workflow that zips tool folders",
-      "go": "copy [templates/release.yml](templates/release.yml) into your target repository."
+      "go": "open [templates/release.yml](templates/release.yml) directly; you do not need this CLI."
     }
   ],
   "visitors": [
@@ -29,8 +29,8 @@
       "a": "In ~/.config/publish-tool/config.json (copied from config.example.json), environment variables, or --source and --target flags"
     },
     {
-      "q": "How do you opt a tool folder into publishing?",
-      "a": "Add a publish.json manifest inside the tool folder with name, description, and include paths"
+      "q": "How do you opt a tool folder into publishing and group it in the target README?",
+      "a": "Add a publish.json manifest inside the tool folder with name, group, description, and include paths"
     },
     {
       "q": "How do you preview staged changes without modifying the target repository?",
@@ -65,6 +65,19 @@
           ]
         },
         {
+          "type": "list",
+          "items": [
+            {
+              "name": "Target README sync",
+              "says": "Updates target `README.noslop.json` via `noslop_readme_script` (or `NOSLOP_README_SCRIPT`), or table markers in `README.md`."
+            },
+            {
+              "name": "Catalog tracking",
+              "says": "Updates `catalog_path` after pushes and auto-commits it when `commit_catalog` is true and no other files are staged."
+            }
+          ]
+        },
+        {
           "type": "note",
           "text": "CLI flags override environment variables, which override `~/.config/publish-tool/config.json`. Copy [templates/release.yml](templates/release.yml) and [templates/README.md](templates/README.md) into a new target repository."
         }
@@ -92,7 +105,7 @@
             },
             {
               "run": "publish-tool --dry-run my-tool",
-              "does": "preview additions, edits, and deletions safely"
+              "does": "preview additions, edits, and deletions without writing"
             },
             {
               "run": "publish-tool my-tool",
@@ -123,7 +136,7 @@
         },
         {
           "type": "note",
-          "text": "Real publishes verify a clean target working tree on the configured branch and pull with `--ff-only` before prompting."
+          "text": "Real publishes require a clean target tree on the configured branch, pull with `--ff-only`, and strip macOS `uchg` flags on copy."
         }
       ]
     },
@@ -136,7 +149,7 @@
           "type": "code",
           "lang": "json",
           "caption": "Example publish.json manifest inside a tool directory.",
-          "code": "{\n  \"name\": \"my-tool\",\n  \"description\": \"Short summary shown in the TUI and root README table.\",\n  \"include\": [\"bin/my-tool\", \"README.md\", \"LICENSE\"],\n  \"overlay\": \"publish\",\n  \"exclude\": [\"*.log\"]\n}"
+          "code": "{\n  \"name\": \"my-tool\",\n  \"group\": \"Workflows\",\n  \"description\": \"Short summary shown in the TUI and root README table.\",\n  \"include\": [\"bin/my-tool\", \"README.md\", \"LICENSE\"],\n  \"overlay\": \"publish\",\n  \"exclude\": [\"*.log\"]\n}"
         },
         {
           "type": "list",
@@ -144,6 +157,10 @@
             {
               "name": "name",
               "says": "Target folder name in the public repository (defaults to the directory name)."
+            },
+            {
+              "name": "group",
+              "says": "Optional category heading used for grouped tables in the target README."
             },
             {
               "name": "description",

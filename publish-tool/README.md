@@ -4,7 +4,7 @@ A terminal TUI and CLI that publishes opt-in tool folders from a source reposito
 
 Use this when you maintain tools in a private repository and want per-tool manifests, diff previews, and rolling release zips.
 
-- **You only want the GitHub Actions workflow that zips tool folders:** copy [templates/release.yml](templates/release.yml) into your target repository.
+- **You only want the GitHub Actions workflow that zips tool folders:** open [templates/release.yml](templates/release.yml) directly; you do not need this CLI.
 
 ## Install and configure
 
@@ -15,6 +15,9 @@ Requires Python 3.9 or newer and git; install into ~/.local/bin, then configure 
 ./install.sh --in-place                                     # symlink directly to this checkout instead
 cp config.example.json ~/.config/publish-tool/config.json   # create your config from the example
 ```
+
+- **Target README sync:** Updates target `README.noslop.json` via `noslop_readme_script` (or `NOSLOP_README_SCRIPT`), or table markers in `README.md`.
+- **Catalog tracking:** Updates `catalog_path` after pushes and auto-commits it when `commit_catalog` is true and no other files are staged.
 
 > [!NOTE]
 > CLI flags override environment variables, which override `~/.config/publish-tool/config.json`. Copy [templates/release.yml](templates/release.yml) and [templates/README.md](templates/README.md) into a new target repository.
@@ -27,7 +30,7 @@ Run with no arguments for the interactive TUI, or pass flags and tool names on t
 publish-tool                     # pick tools and inspect diffs in the TUI
 publish-tool --list              # print discovered tools and change counts
 publish-tool --diff my-tool      # print the unified diff for one tool
-publish-tool --dry-run my-tool   # preview additions, edits, and deletions safely
+publish-tool --dry-run my-tool   # preview additions, edits, and deletions without writing
 publish-tool my-tool             # pull, confirm, commit, and push selected tools
 ```
 
@@ -37,7 +40,7 @@ publish-tool my-tool             # pull, confirm, commit, and push selected tool
 - **Enter or q / Esc:** Confirm selection to publish, or quit without changes.
 
 > [!NOTE]
-> Real publishes verify a clean target working tree on the configured branch and pull with `--ff-only` before prompting.
+> Real publishes require a clean target tree on the configured branch, pull with `--ff-only`, and strip macOS `uchg` flags on copy.
 
 ## Opt a tool into publishing
 
@@ -48,6 +51,7 @@ Example publish.json manifest inside a tool directory.
 ```json
 {
   "name": "my-tool",
+  "group": "Workflows",
   "description": "Short summary shown in the TUI and root README table.",
   "include": ["bin/my-tool", "README.md", "LICENSE"],
   "overlay": "publish",
@@ -56,6 +60,7 @@ Example publish.json manifest inside a tool directory.
 ```
 
 - **name:** Target folder name in the public repository (defaults to the directory name).
+- **group:** Optional category heading used for grouped tables in the target README.
 - **description:** Summary printed in lists, the TUI, and the target README table.
 - **include:** Relative files or folders copied from the tool directory into staging.
 - **overlay:** Optional subfolder overlaid on top of staged files and excluded from include copies.

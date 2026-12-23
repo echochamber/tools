@@ -6,5 +6,6 @@
   "branch": "main",
   "remote": "origin",
   "catalog_path": null,
+  "commit_catalog": true,
   "noslop_readme_script": null
 }

@@ -908,6 +908,147 @@ class TestTuiViewportAndInstaller(unittest.TestCase):
             self.assertTrue(installed_bin.is_symlink())
             self.assertEqual(installed_bin.resolve(), SCRIPT_PATH.resolve())
 
+    def test_grouped_noslop_readme_tables_and_extraction(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            dst = root / "dst"
+            src.mkdir()
+            dst.mkdir()
+
+            fake_noslop = root / "fake-noslop.sh"
+            fake_noslop.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            fake_noslop.chmod(0o755)
+
+            plan_data = {
+                "type": "readme",
+                "name": "tools",
+                "sections": [
+                    {
+                        "id": "tools",
+                        "blocks": [
+                            {
+                                "type": "table",
+                                "columns": ["Tool", "Description", "Download"],
+                                "rows": [],
+                            }
+                        ],
+                    }
+                ],
+            }
+            (dst / "README.noslop.json").write_text(json.dumps(plan_data), encoding="utf-8")
+            for name in ("alpha", "beta", "gamma"):
+                (dst / name).mkdir()
+
+            tools = [
+                pt.PublishableTool(
+                    name="alpha",
+                    description="Alpha tool",
+                    source_dir=src / "alpha",
+                    rel_source_dir="alpha",
+                    include=[],
+                    overlay=None,
+                    exclude=[],
+                    group="Security",
+                ),
+                pt.PublishableTool(
+                    name="beta",
+                    description="Beta tool",
+                    source_dir=src / "beta",
+                    rel_source_dir="beta",
+                    include=[],
+                    overlay=None,
+                    exclude=[],
+                    group="Workflows",
+                ),
+                pt.PublishableTool(
+                    name="gamma",
+                    description="Gamma tool",
+                    source_dir=src / "gamma",
+                    rel_source_dir="gamma",
+                    include=[],
+                    overlay=None,
+                    exclude=[],
+                    group=None,
+                ),
+            ]
+            cfg = pt.Config(
+                source_repo=src,
+                target_repo=dst,
+                github_repo="demo/tools",
+                noslop_readme_script=fake_noslop,
+                noslop_explicit=True,
+            )
+            updated = pt.update_target_readme(cfg, tools)
+            self.assertIn("README.noslop.json", updated)
+
+            updated_plan = json.loads((dst / "README.noslop.json").read_text(encoding="utf-8"))
+            tbl = updated_plan["sections"][0]["blocks"][0]
+            self.assertNotIn("rows", tbl)
+            self.assertEqual([g["name"] for g in tbl["groups"]], ["Security", "Workflows", "Other"])
+            self.assertEqual(len(tbl["groups"][0]["rows"]), 1)
+
+            # Re-extracting descriptions and groups from grouped table preserves metadata
+            descs, groups, order = pt.extract_existing_table_meta(dst)
+            self.assertEqual(descs["alpha"], "Alpha tool")
+            self.assertEqual(groups["alpha"], "Security")
+            self.assertEqual(groups["beta"], "Workflows")
+            self.assertEqual(order, ["Security", "Workflows", "Other"])
+
+    def test_commit_and_push_catalog_isolates_unrelated_dirty_and_staged_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bare_src = root / "src-remote.git"
+            src = root / "src"
+            dst = root / "dst"
+            dst.mkdir()
+
+            subprocess.run(["git", "init", "--bare", str(bare_src)], check=True, capture_output=True)
+            subprocess.run(["git", "clone", str(bare_src), str(src)], check=True, capture_output=True)
+            _init_git_identity(src)
+            _git(src, "checkout", "-B", "main")
+            catalog = src / "toolbox" / "catalog.jsonl"
+            catalog.parent.mkdir(parents=True)
+            catalog.write_text('{"id":"alpha","doc":"toolbox/alpha/README.md"}\n', encoding="utf-8")
+            (src / "other.txt").write_text("v1\n", encoding="utf-8")
+            _git(src, "add", "toolbox/catalog.jsonl", "other.txt")
+            _git(src, "commit", "-m", "init")
+            _git(src, "push", "-u", "origin", "main")
+
+            # Leave an unrelated unstaged modification in src
+            (src / "other.txt").write_text("dirty-unstaged\n", encoding="utf-8")
+            catalog.write_text(
+                '{"id":"alpha","doc":"toolbox/alpha/README.md","published":{"last_commit":"deadbee"}}\n',
+                encoding="utf-8",
+            )
+
+            cfg = pt.Config(
+                source_repo=src,
+                target_repo=dst,
+                github_repo="owner/tools",
+                catalog_path=catalog,
+                commit_catalog=True,
+            )
+            committed, note = pt.commit_and_push_catalog(cfg, ["alpha"], "deadbee")
+            self.assertTrue(committed)
+            self.assertIn("committed and pushed toolbox/catalog.jsonl", note)
+            # Unrelated dirty file stays unstaged and untouched
+            status = _git(src, "status", "--porcelain").strip()
+            self.assertEqual(status, "M other.txt")
+            # Remote has the catalog commit
+            remote_msg = _git(bare_src, "log", "-1", "--pretty=%s", "main").strip()
+            self.assertEqual(remote_msg, "catalog: record publish of alpha (deadbee)")
+
+            # When another file IS staged, skip auto-commit rather than mixing commits
+            _git(src, "add", "other.txt")
+            catalog.write_text(
+                '{"id":"alpha","doc":"toolbox/alpha/README.md","published":{"last_commit":"cafebab"}}\n',
+                encoding="utf-8",
+            )
+            committed2, note2 = pt.commit_and_push_catalog(cfg, ["alpha"], "cafebab")
+            self.assertFalse(committed2)
+            self.assertIn("unrelated staged files: other.txt", note2)
+
 
 if __name__ == "__main__":
     unittest.main()

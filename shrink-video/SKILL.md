@@ -16,12 +16,13 @@ It writes an mp4 beside the original, never touches the original, and prints siz
 - **Smaller still:** `--width 1350` (any width). Encode from the original each time, not from an earlier output.
 - **Paths:** macOS recording names have a special space (U+202F) before AM/PM. The script accepts the path with a normal space too.
 
-## Automatic copies of new recordings
+## Automatic handling of new captures
 
-If the automatic job is installed (see README.md), new screen recordings in the screenshots folder are shrunk without an agent: the launchd job `com.user.shrink-recordings` runs `scripts/shrink-new-recordings.py` when that folder changes. Check for an existing small copy before making one.
+If the automatic job is installed (see README.md), new captures in the watched folder are handled without an agent: the launchd job `com.user.shrink-recordings` runs `scripts/shrink-new-recordings.py` when that folder changes. Check `videos/` before re-encoding a recent recording.
 
-- **On or off:** `enabled = true` or `false` in `~/.config/shrink-video.conf`. It applies to the next recording. A missing file means on.
-- **What it picks up:** files with the macOS `Screen Recording ... .mov` name, modified in the last hour, not handled before and with no small copy yet. Handled names are in `~/.local/state/shrink-video/seen.txt`.
+- **Settings:** `enabled`, `auto_title`, `title_screenshots`, and `keep_raw` in `~/.config/shrink-video.conf`. Changes apply to the next capture.
+- **What it picks up:** macOS `Screen Recording ... .mov`, QuickRecorder `Recording at ... .mp4`/`.mov`, and (when `title_screenshots = true`) macOS `Screenshot ... .png` files modified in the last hour. Handled names are recorded in `~/.local/state/shrink-video/seen.txt`.
+- **Outputs:** Verified videos move into `videos/` and raw files are removed unless `keep_raw = true`; tagged PNGs move into `pictures/`. Timestamps and capture metadata are preserved, and `comment=shrink-video` prevents re-encoding.
 - **Log:** `~/Library/Logs/shrink-recordings.log`. Job status: `launchctl list | grep shrink-recordings`.
 
 ## Check before reporting

@@ -1,8 +1,9 @@
 {
   "type": "readme",
   "name": "shrink-video",
-  "what": "A macOS `launchd` watcher and `ffmpeg` script that writes smaller H.264 MP4 copies beside new screen recordings.",
-  "for": "Use this on macOS when `Screen Recording ... .mov` files are too large to share and you want automatic small copies.",
+  "what": "A macOS `launchd` watcher and `ffmpeg` script that shrinks new screen recordings into verified H.264 MP4s and organizes captures.",
+  "for": "Use this on macOS when Screen Recording or QuickRecorder captures are too large to share and you want automatic compression.",
+  "agents": "SKILL.md",
   "elsewhere": [
     {
       "if": "You only want to compress one video without installing a background job",
@@ -11,11 +12,11 @@
   ],
   "visitors": [
     {
-      "who": "a Mac user whose Cmd+Shift+5 screen recordings are too big for Slack",
+      "who": "a Mac user whose Cmd+Shift+5 or QuickRecorder screen recordings are too big for Slack",
       "stays": true
     },
     {
-      "who": "a user checking how to pause or uninstall the launchd watcher",
+      "who": "a user checking how to keep raw files, pause the watcher, or uninstall it",
       "stays": true
     },
     {
@@ -29,12 +30,12 @@
       "a": "ffmpeg (via brew install ffmpeg)"
     },
     {
-      "q": "How do you temporarily pause automatic shrinking?",
-      "a": "Set enabled = false in ~/.config/shrink-video.conf"
+      "q": "How do you temporarily pause automatic shrinking or keep raw recordings?",
+      "a": "Set enabled = false or keep_raw = true in ~/.config/shrink-video.conf"
     },
     {
-      "q": "Does shrink-video modify or delete the original .mov recording?",
-      "a": "No, the original file is never changed."
+      "q": "Where do processed videos and screenshots go?",
+      "a": "Shrunk videos move into videos/ and tagged PNG screenshots move into pictures/ inside the watched folder"
     },
     {
       "q": "How do you watch a custom folder instead of the macOS screenshot folder?",
@@ -73,7 +74,7 @@
             },
             {
               "do": "Create ~/.config/shrink-video.conf",
-              "detail": "Controls the on/off switch without restarting launchd."
+              "detail": "Controls `enabled`, `keep_raw`, `title_screenshots`, and `auto_title` without restarting launchd."
             },
             {
               "do": "Load the LaunchAgent",
@@ -89,23 +90,27 @@
     },
     {
       "id": "use",
-      "heading": "Use, pause, or shrink by hand",
-      "lead": "Record with `Cmd+Shift+5`; notifications mark start and finish, and the original `.mov` stays untouched.",
+      "heading": "Configure watching or shrink by hand",
+      "lead": "New Screen Recordings, QuickRecorder videos, and PNG screenshots move into `videos/` and `pictures/` inside the watched folder.",
       "blocks": [
         {
           "type": "list",
           "items": [
             {
-              "name": "Output sizing",
-              "says": "Encodes H.264 at 75% width (capped at 2560px); deletes the MP4 if it is not smaller."
+              "name": "Compression and safety",
+              "says": "Encodes H.264 at 75% width (2560px max), verifies frames, duration, and audio, or remuxes if already smaller."
             },
             {
-              "name": "Backlog safety",
-              "says": "Skips recordings older than one hour so installing does not convert old files."
+              "name": "Raw file cleanup",
+              "says": "Removes raw videos only after verification passes; set `keep_raw = true` in `~/.config/shrink-video.conf` to keep them."
             },
             {
-              "name": "Turn on or off",
-              "says": "Set `enabled = true` or `false` in `~/.config/shrink-video.conf`."
+              "name": "Screenshots and metadata",
+              "says": "Tags timestamps, source name, frontmost app, and `comment=shrink-video`; set `title_screenshots = false` to skip PNGs."
+            },
+            {
+              "name": "Naming and backlog",
+              "says": "Skips files older than one hour (unless `--backfill` is passed) and falls back to timestamp stems without `title-video.py`."
             }
           ]
         },
@@ -114,7 +119,7 @@
           "lines": [
             {
               "run": "scripts/shrink-video.sh \"video.mov\"",
-              "does": "shrink one video at 75% width"
+              "does": "shrink one video beside the untouched original"
             },
             {
               "run": "scripts/shrink-video.sh \"video.mov\" --full-size",
@@ -123,19 +128,23 @@
             {
               "run": "scripts/shrink-video.sh \"video.mov\" --width 1280",
               "does": "shrink to an explicit pixel width"
+            },
+            {
+              "run": "scripts/shrink-new-recordings.py --backfill ~/Screenshots",
+              "does": "process older captures in a folder once"
             }
           ]
         },
         {
           "type": "note",
-          "text": "After `./install.sh`, the same script lives at `~/.local/share/shrink-video/scripts/shrink-video.sh`."
+          "text": "Pause automatic processing any time by setting `enabled = false` in `~/.config/shrink-video.conf`."
         }
       ]
     },
     {
       "id": "troubleshoot",
       "heading": "Troubleshoot or uninstall",
-      "lead": "Check the launchd log if a recording produces no notification within a minute.",
+      "lead": "Check the launchd log if a capture produces no notification within a minute.",
       "blocks": [
         {
           "type": "commands",
@@ -156,7 +165,7 @@
         },
         {
           "type": "note",
-          "text": "The watcher matches English macOS names (`Screen Recording ... .mov`); edit `RECORDING` in `scripts/shrink-new-recordings.py` for other locales."
+          "text": "Matches English macOS and QuickRecorder names; edit `VIDEO_PATTERNS` and `IMAGE_PATTERNS` in `scripts/shrink-new-recordings.py` for other locales."
         },
         {
           "type": "more",
@@ -193,7 +202,7 @@
             ],
             [
               "`shrink-video.conf`",
-              "Default on/off config copied to ~/.config/shrink-video.conf"
+              "Default config copied to ~/.config/shrink-video.conf"
             ],
             [
               "`scripts/shrink-video.sh`",
@@ -201,7 +210,7 @@
             ],
             [
               "`scripts/shrink-new-recordings.py`",
-              "Detects settled new recordings and runs the encoder"
+              "Watches, shrinks, verifies, tags, and organizes new captures"
             ],
             [
               "`SKILL.md`",

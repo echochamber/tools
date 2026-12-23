@@ -89,6 +89,7 @@ class Config:
     branch: str = "main"
     remote: str = "origin"
     catalog_path: Path | None = None
+    commit_catalog: bool = True
     noslop_readme_script: Path | None = None
     noslop_explicit: bool = False
 
@@ -294,6 +295,9 @@ def load_config(
             cat_p = source_repo / cat_p
         catalog_path = cat_p.resolve()
 
+    raw_commit_catalog = cfg_data.get("commit_catalog", True)
+    commit_catalog = bool(raw_commit_catalog)
+
     raw_noslop = _resolve_setting(
         None,
         "NOSLOP_README_SCRIPT",
@@ -335,6 +339,7 @@ def load_config(
         branch=branch,
         remote=remote,
         catalog_path=catalog_path,
+        commit_catalog=commit_catalog,
         noslop_readme_script=noslop_script,
         noslop_explicit=noslop_explicit,
     )
@@ -394,6 +399,7 @@ class PublishableTool:
     include: list[str]
     overlay: str | None
     exclude: list[str]
+    group: str | None = None
     manifest_path: Path | None = None
     status: str = "UP TO DATE"
     delta: FileDelta = field(default_factory=FileDelta)
@@ -522,6 +528,14 @@ def discover_tools(config: Config) -> list[PublishableTool]:
         else:
             raise ManifestError(f"{manifest_path}: 'description' must be a string")
 
+        raw_group = data.get("group")
+        if raw_group is None:
+            group = None
+        elif isinstance(raw_group, str):
+            group = raw_group.strip() or None
+        else:
+            raise ManifestError(f"{manifest_path}: 'group' must be a string or null")
+
         raw_include = data.get("include", [])
         if not isinstance(raw_include, list) or not all(
             isinstance(item, str) for item in raw_include
@@ -554,6 +568,7 @@ def discover_tools(config: Config) -> list[PublishableTool]:
                 include=list(raw_include),
                 overlay=overlay,
                 exclude=list(DEFAULT_EXCLUDES) + list(raw_exclude),
+                group=group,
                 manifest_path=manifest_path,
             )
         )
@@ -604,7 +619,9 @@ def copy_entry(
         elif dst.is_symlink() or dst.exists():
             dst.unlink()
         dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dst)
+        # Use shutil.copy (content + mode bits) rather than copy2 so macOS uchg flags on
+        # locked local hook folders are never propagated into the published target repo.
+        shutil.copy(src, dst)
 
 
 def stage_tool(tool: PublishableTool, stage_dir: Path, config: Config) -> None:
@@ -1047,8 +1064,13 @@ def _extract_tool_name_from_cell(cell: str) -> str:
     return stripped
 
 
-def extract_existing_descriptions(target_repo: Path) -> dict[str, str]:
+def extract_existing_table_meta(
+    target_repo: Path,
+) -> tuple[dict[str, str], dict[str, str], list[str]]:
+    """Return (descriptions_by_name, groups_by_name, group_order) from target README files."""
     descriptions: dict[str, str] = {}
+    groups: dict[str, str] = {}
+    group_order: list[str] = []
     plan_path = target_repo / "README.noslop.json"
     if plan_path.is_file():
         try:
@@ -1068,6 +1090,20 @@ def extract_existing_descriptions(target_repo: Path) -> dict[str, str]:
                             desc = str(row[1]).strip()
                             if name and desc and name not in descriptions:
                                 descriptions[name] = desc
+                    for grp in block.get("groups", []):
+                        if not isinstance(grp, dict):
+                            continue
+                        gname = str(grp.get("name", "")).strip()
+                        if gname and gname not in group_order:
+                            group_order.append(gname)
+                        for row in grp.get("rows", []):
+                            if isinstance(row, list) and len(row) >= 2:
+                                name = _extract_tool_name_from_cell(str(row[0]))
+                                desc = str(row[1]).strip()
+                                if name and desc and name not in descriptions:
+                                    descriptions[name] = desc
+                                if name and gname and name not in groups:
+                                    groups[name] = gname
 
     readme_path = target_repo / "README.md"
     if readme_path.is_file():
@@ -1089,7 +1125,42 @@ def extract_existing_descriptions(target_repo: Path) -> dict[str, str]:
             if name and desc and name not in descriptions:
                 descriptions[name] = desc
 
+    return descriptions, groups, group_order
+
+
+def extract_existing_descriptions(target_repo: Path) -> dict[str, str]:
+    descriptions, _, _ = extract_existing_table_meta(target_repo)
     return descriptions
+
+
+def build_readme_groups(
+    published_dirs: list[str],
+    rows: list[list[str]],
+    tool_by_name: dict[str, PublishableTool],
+    existing_groups: dict[str, str],
+    existing_group_order: list[str],
+) -> list[dict[str, object]]:
+    """Partition rows into ordered noslop table groups when multiple groups are present."""
+    grouped: dict[str, list[list[str]]] = {}
+    for name, row in zip(published_dirs, rows):
+        gname = (
+            (tool_by_name[name].group if name in tool_by_name else None)
+            or existing_groups.get(name)
+            or "Other"
+        )
+        grouped.setdefault(gname, []).append(row)
+
+    ordered_names: list[str] = []
+    for g in existing_group_order:
+        if g in grouped and g not in ordered_names:
+            ordered_names.append(g)
+    for g in sorted(grouped):
+        if g != "Other" and g not in ordered_names:
+            ordered_names.append(g)
+    if "Other" in grouped and "Other" not in ordered_names:
+        ordered_names.append("Other")
+
+    return [{"name": g, "rows": grouped[g]} for g in ordered_names]
 
 
 def build_readme_rows(
@@ -1124,7 +1195,9 @@ def update_target_readme(
         for p in target_repo.iterdir()
         if p.is_dir() and not p.name.startswith(".")
     )
-    existing_descriptions = extract_existing_descriptions(target_repo)
+    existing_descriptions, existing_groups, existing_group_order = (
+        extract_existing_table_meta(target_repo)
+    )
     rows = build_readme_rows(config, published_dirs, tool_by_name, existing_descriptions)
 
     plan_path = target_repo / "README.noslop.json"
@@ -1135,11 +1208,27 @@ def update_target_readme(
                 return []
             orig_text = plan_path.read_text(encoding="utf-8")
             plan = json.loads(orig_text)
+            any_grouped = any(
+                (tool_by_name[n].group if n in tool_by_name else None)
+                or existing_groups.get(n)
+                for n in published_dirs
+            )
+            groups = build_readme_groups(
+                published_dirs, rows, tool_by_name, existing_groups, existing_group_order
+            )
+            use_groups = len(groups) >= 2 and (
+                len(rows) > 7 or any_grouped or bool(existing_group_order)
+            )
             for section in plan.get("sections", []):
                 if section.get("id") == "tools":
                     for block in section.get("blocks", []):
                         if block.get("type") == "table":
-                            block["rows"] = rows
+                            if use_groups:
+                                block.pop("rows", None)
+                                block["groups"] = groups
+                            else:
+                                block.pop("groups", None)
+                                block["rows"] = rows
                             break
             plan_path.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
             try:
@@ -1288,6 +1377,76 @@ def update_catalog(
                     pass
             raise
     return updated_ids
+
+
+def commit_and_push_catalog(
+    config: Config,
+    updated_ids: list[str],
+    commit_sha: str,
+) -> tuple[bool, str]:
+    """Commit ONLY catalog_path in source_repo and push to its upstream, leaving other dirty files alone."""
+    catalog_path = config.catalog_path
+    if not updated_ids or not config.commit_catalog or catalog_path is None:
+        return False, ""
+
+    source_repo = config.source_repo.resolve()
+    cat_res = catalog_path.resolve()
+    if not cat_res.is_relative_to(source_repo):
+        return False, f"skipped auto-commit ({cat_res} is outside {source_repo})"
+
+    if git(source_repo, "rev-parse", "--is-inside-work-tree", check=False).returncode != 0:
+        return False, f"skipped auto-commit ({source_repo} is not a git repo)"
+
+    cat_rel = cat_res.relative_to(source_repo).as_posix()
+
+    # Do not hijack another session's staged files.
+    staged = [
+        line.strip()
+        for line in git(source_repo, "diff", "--cached", "--name-only", check=False).stdout.splitlines()
+        if line.strip()
+    ]
+    other_staged = [p for p in staged if p != cat_rel]
+    if other_staged:
+        return (
+            False,
+            f"skipped auto-commit in {source_repo} (unrelated staged files: {', '.join(other_staged)})",
+        )
+
+    git(source_repo, "add", "--", cat_rel)
+    if git(source_repo, "diff", "--cached", "--quiet", "--", cat_rel, check=False).returncode == 0:
+        return False, "catalog unchanged"
+
+    names = ", ".join(updated_ids)
+    git(
+        source_repo,
+        "commit",
+        "--only",
+        "-m",
+        f"catalog: record publish of {names} ({commit_sha})",
+        "--",
+        cat_rel,
+    )
+    src_sha = git(source_repo, "rev-parse", "--short", "HEAD").stdout.strip()
+
+    upstream = git(
+        source_repo,
+        "rev-parse",
+        "--abbrev-ref",
+        "--symbolic-full-name",
+        "@{u}",
+        check=False,
+    )
+    if upstream.returncode != 0:
+        return True, f"committed {cat_rel} ({src_sha}); no upstream configured to push"
+
+    try:
+        git(source_repo, "push")
+    except subprocess.CalledProcessError as err:
+        return (
+            True,
+            f"committed {cat_rel} ({src_sha}), but push failed: {_format_cmd_error(err)}",
+        )
+    return True, f"committed and pushed {cat_rel} ({src_sha})"
 
 
 def git(
@@ -1469,11 +1628,16 @@ def publish_selected(
     commit_sha = git(target_repo, "rev-parse", "--short", "HEAD").stdout.strip()
 
     updated_catalog: list[str] = []
+    catalog_git_note = ""
     try:
         updated_catalog = update_catalog(config, selected, commit_sha)
+        if updated_catalog:
+            _, catalog_git_note = commit_and_push_catalog(
+                config, updated_catalog, commit_sha
+            )
     except Exception as err:
         print(
-            f"Warning: push succeeded ({commit_sha}), but updating catalog failed: {err}",
+            f"Warning: push succeeded ({commit_sha}), but updating/pushing catalog failed: {err}",
             file=sys.stderr,
         )
 
@@ -1489,8 +1653,9 @@ def publish_selected(
         for t in selected:
             print(f"  {t.name}: {target_repo / t.name}")
     if updated_catalog:
+        suffix = f" ({catalog_git_note})" if catalog_git_note else ""
         print(
-            f"  Catalog:  updated published metadata for {', '.join(updated_catalog)}"
+            f"  Catalog:  updated published metadata for {', '.join(updated_catalog)}{suffix}"
         )
     return 0
 
