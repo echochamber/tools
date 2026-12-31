@@ -23,6 +23,8 @@ Each tool folder contains its own source, README, and LICENSE file.
 | [janitor](https://github.com/echochamber/tools/tree/main/janitor) | Scheduled age-based macOS file pruner driven by JSON rules. | [janitor.zip](https://github.com/echochamber/tools/releases/download/janitor-latest/janitor.zip) |
 | [shrink-video](https://github.com/echochamber/tools/tree/main/shrink-video) | Shrinks new macOS screen recordings into smaller H.264 MP4s automatically. | [shrink-video.zip](https://github.com/echochamber/tools/releases/download/shrink-video-latest/shrink-video.zip) |
 | [wireframe](https://github.com/echochamber/tools/tree/main/wireframe) | Renders live web pages as gray-box wireframe PNGs with proposed placeholders. | [wireframe.zip](https://github.com/echochamber/tools/releases/download/wireframe-latest/wireframe.zip) |
+| **Agent Tooling** |  |  |
+| [model-freshness](https://github.com/echochamber/tools/tree/main/model-freshness) | Checks prompts, skills, and subagent calls for outdated model names. | [model-freshness.zip](https://github.com/echochamber/tools/releases/download/model-freshness-latest/model-freshness.zip) |
 
 ## How releases work
 

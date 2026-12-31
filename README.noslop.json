@@ -104,6 +104,16 @@
                   "[wireframe.zip](https://github.com/echochamber/tools/releases/download/wireframe-latest/wireframe.zip)"
                 ]
               ]
+            },
+            {
+              "name": "Agent Tooling",
+              "rows": [
+                [
+                  "[model-freshness](https://github.com/echochamber/tools/tree/main/model-freshness)",
+                  "Checks prompts, skills, and subagent calls for outdated model names.",
+                  "[model-freshness.zip](https://github.com/echochamber/tools/releases/download/model-freshness-latest/model-freshness.zip)"
+                ]
+              ]
             }
           ]
         }

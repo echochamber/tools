@@ -1,0 +1,110 @@
+name: Check model freshness
+description: Scan repository prompts, agents, and skills for outdated versioned model names using live public model catalogs.
+
+inputs:
+  mode:
+    description: Scan scope ("full" scans the repo; "pr-diff" scans only added lines since diff-base).
+    required: false
+    default: "full"
+  diff-base:
+    description: Git ref for pr-diff mode (e.g. origin/dev or github.event.pull_request.base.sha).
+    required: false
+    default: ""
+  paths:
+    description: Optional space-separated paths to scan (overrides default repo discovery).
+    required: false
+    default: ""
+  config:
+    description: Optional path to .model-freshness.json config file.
+    required: false
+    default: ""
+  fail-on-findings:
+    description: Exit non-zero when outdated model names are found ("true" or "false").
+    required: false
+    default: "true"
+  severity:
+    description: GitHub annotation level ("warning" or "error").
+    required: false
+    default: "warning"
+  report-path:
+    description: Optional path to write the Markdown report.
+    required: false
+    default: ""
+
+outputs:
+  count:
+    description: Number of outdated model references found.
+    value: ${{ steps.scan.outputs.count }}
+  has-findings:
+    description: '"true" when at least one outdated model reference was found, otherwise "false".'
+    value: ${{ steps.scan.outputs.has_findings }}
+  report-path:
+    description: Path to the written Markdown report file.
+    value: ${{ steps.scan.outputs.report_path }}
+
+runs:
+  using: composite
+  steps:
+    - id: scan
+      name: Run model freshness scan
+      shell: bash
+      env:
+        MF_MODE: ${{ inputs.mode }}
+        MF_DIFF_BASE: ${{ inputs.diff-base }}
+        MF_PATHS: ${{ inputs.paths }}
+        MF_CONFIG: ${{ inputs.config }}
+        MF_FAIL: ${{ inputs.fail-on-findings }}
+        MF_SEVERITY: ${{ inputs.severity }}
+        MF_REPORT: ${{ inputs.report-path }}
+      run: |
+        set -euo pipefail
+        REPORT="${MF_REPORT:-${RUNNER_TEMP:-/tmp}/model-freshness-report.md}"
+        ARGS=(
+          --mode repo
+          --catalog-source public
+          --format github
+          --severity "$MF_SEVERITY"
+          --fail-open-network
+          --write-report "$REPORT"
+        )
+        if [ "$MF_MODE" = "pr-diff" ] && [ -n "$MF_DIFF_BASE" ]; then
+          ARGS+=(--diff-base "$MF_DIFF_BASE")
+        fi
+        if [ -n "$MF_CONFIG" ]; then
+          ARGS+=(--repo-config "$MF_CONFIG")
+        fi
+        if [ -n "$MF_PATHS" ]; then
+          # shellcheck disable=SC2206
+          EXTRA_PATHS=($MF_PATHS)
+          ARGS+=(--paths "${EXTRA_PATHS[@]}")
+        fi
+
+        set +e
+        python3 "${{ github.action_path }}/../model_freshness.py" "${ARGS[@]}" --no-fail-on-findings
+        SCAN_RC=$?
+        set -e
+
+        COUNT=$(python3 - "$REPORT" <<'PY'
+        import pathlib, re, sys
+        txt = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8") if pathlib.Path(sys.argv[1]).is_file() else ""
+        m = re.search(r"Outdated Model Names \((\d+) finding", txt)
+        print(m.group(1) if m else "0")
+        PY
+        )
+
+        {
+          echo "count=$COUNT"
+          if [ "$COUNT" -gt 0 ]; then
+            echo "has_findings=true"
+          else
+            echo "has_findings=false"
+          fi
+          echo "report_path=$REPORT"
+        } >> "$GITHUB_OUTPUT"
+
+        if [ "$SCAN_RC" -ne 0 ]; then
+          exit "$SCAN_RC"
+        fi
+        if [ "$MF_FAIL" = "true" ] && [ "$COUNT" -gt 0 ]; then
+          exit 1
+        fi

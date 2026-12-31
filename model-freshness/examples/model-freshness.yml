@@ -1,0 +1,68 @@
+name: Model freshness
+
+on:
+  schedule:
+    # Weekly Monday 16:00 UTC (08:00 PT)
+    - cron: "0 16 * * 1"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "CLAUDE.md"
+      - "AGENTS.md"
+      - "GEMINI.md"
+      - ".claude/**"
+      - ".agents/**"
+      - ".gemini/**"
+      - "skills/**"
+      - ".model-freshness.json"
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  pr-diff:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      # In Mana Pool repos using vendored ciutils, use: ./dev/ci/actions/check-model-freshness
+      - uses: echochamber/tools/model-freshness/action@main
+        with:
+          mode: pr-diff
+          diff-base: ${{ github.event.pull_request.base.sha }}
+          fail-on-findings: "false"
+          severity: warning
+
+  scheduled-sweep:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - id: freshness
+        # In Mana Pool repos using vendored ciutils, use: ./dev/ci/actions/check-model-freshness
+        uses: echochamber/tools/model-freshness/action@main
+        with:
+          mode: full
+          fail-on-findings: "false"
+          severity: warning
+
+      - name: Sync tracking issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HAS_FINDINGS: ${{ steps.freshness.outputs.has-findings }}
+          REPORT_PATH: ${{ steps.freshness.outputs.report-path }}
+        run: |
+          TITLE="Outdated model names in prompts or skills"
+          EXISTING=$(gh issue list --state open --search "in:title \"$TITLE\"" --json number --jq '.[0].number // ""')
+          if [ "$HAS_FINDINGS" = "true" ]; then
+            if [ -n "$EXISTING" ]; then
+              gh issue edit "$EXISTING" --body-file "$REPORT_PATH"
+            else
+              gh issue create --title "$TITLE" --body-file "$REPORT_PATH"
+            fi
+          elif [ -n "$EXISTING" ]; then
+            gh issue close "$EXISTING" --comment "All outdated model names have been updated."
+          fi

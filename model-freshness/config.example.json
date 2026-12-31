@@ -1,0 +1,11 @@
+{
+  "catalog_ttl_seconds": 21600,
+  "cooldown_hours": 24,
+  "providers": ["claude", "antigravity", "grok"],
+  "owned_git_orgs": [],
+  "owned_local_plugins": ["migrated-settings"],
+  "exclude_skills": [],
+  "extra_scan_paths": [],
+  "ignore_models": [],
+  "ignore_files": []
+}
