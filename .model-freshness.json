@@ -1,0 +1,5 @@
+{
+  "extra_paths": ["."],
+  "skip_dirs": ["model-freshness", ".github"],
+  "ignore_files": ["README.md", "README.noslop.json"]
+}
